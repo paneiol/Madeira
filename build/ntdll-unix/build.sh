@@ -63,6 +63,9 @@ compile_one() {
         echo "FAILED"
         FAILED=$((FAILED + 1))
         FAILED_FILES="$FAILED_FILES $name"
+        # Show the compiler diagnostics (usually only in $OBJ_DIR/$name.err,
+        # which never reaches CI logs) so failures are actionable.
+        sed -n '1,80p' "$OBJ_DIR/$name.err" | sed 's/^/    /'
     fi
 }
 
@@ -99,6 +102,9 @@ compile_unixlib() {
         echo "FAILED"
         FAILED=$((FAILED + 1))
         FAILED_FILES="$FAILED_FILES $name"
+        # Show the compiler diagnostics (usually only in $OBJ_DIR/$name.err,
+        # which never reaches CI logs) so failures are actionable.
+        sed -n '1,80p' "$OBJ_DIR/$name.err" | sed 's/^/    /'
     fi
 }
 
@@ -231,6 +237,7 @@ else
     echo "FAILED"
     FAILED=$((FAILED + 1))
     FAILED_FILES="$FAILED_FILES wg_parser_apple_ios"
+    sed -n '1,80p' "$OBJ_DIR/wg_parser_apple_ios.err" | sed 's/^/    /'
 fi
 
 for src in $WINE_SRC/dlls/ntdll/unix/*.c; do

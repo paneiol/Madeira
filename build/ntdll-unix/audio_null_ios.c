@@ -2161,8 +2161,11 @@ static NTSTATUS ios_get_prop_value(void *args) {
  * simply never starts its notify thread, as before.
  */
 #include <stddef.h>
+#include <math.h>
 #include <CoreMIDI/CoreMIDI.h>
 #include <AudioUnit/AudioUnit.h>
+#include <AudioToolbox/AUGraph.h>
+#include <AudioToolbox/MusicDevice.h>
 
 #define IOS_DRV_SUCCESS           1   /* mmsystem.h DRV_SUCCESS */
 #define IOS_DRV_FAILURE           0   /* mmsystem.h DRV_FAILURE */
