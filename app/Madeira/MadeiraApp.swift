@@ -35,6 +35,7 @@ struct MadeiraApp: App {
                 .modifier(ClaimGamepadEvents())
                 .onAppear {
                     ExternalDrives.shared.mountAll()
+                    StudioMode.prepare()   // Madeira Studio: Installers + VST folders in the prefix (StudioMode.swift)
                     GamepadInput.shared.start()
                     HardwareInput.shared.start()
                     JITNetworkShortcut.shared.restoreLeftover()   // also starts its network path monitor

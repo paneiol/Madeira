@@ -207,7 +207,9 @@ enum MadeiraConfig {
     /// other than "0" means on.
     static func flag(_ name: String, fallback: Bool = true) -> Bool {
         if presentCached, let v = all()["env." + name] { return v != "0" }
-        return getenv(name).map { String(cString: $0) != "0" } ?? fallback
+        // Madeira Studio: an unset store/gaming key falls back to off (an
+        // explicit env.NAME above still wins); see StudioMode.swift.
+        return getenv(name).map { String(cString: $0) != "0" } ?? StudioMode.flagFallback(name, fallback: fallback)
     }
 
     /// One-time migration: with no madeira.cfg and at least one legacy file,

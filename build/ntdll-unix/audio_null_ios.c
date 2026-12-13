@@ -2136,34 +2136,90 @@ static NTSTATUS ios_get_prop_value(void *args) {
 
 /* ---------------------------- MIDI and aux ----------------------------
  *
- * There is no MIDI backend on this port.  Saying so was NOT what this file
- * used to do: every one of the seven MIDI/aux slots pointed at one stub that
- * returned STATUS_SUCCESS and wrote nothing at all, which is not "no MIDI",
- * it is "success, and the answer is whatever was already on the caller's
- * stack".  That cost a whole core.
+ * Madeira Studio: REAL MIDI. The upstream Madeira stub section returned
+ * DRV_FAILURE from midi_init ("no MIDI backend on this port"), so winmm
+ * reported zero MIDI devices and no DAW could see a keyboard. This section
+ * is a CoreMIDI backend in the same mirrored-struct style as the rest of
+ * this file, adapted from Wine's own macOS CoreMIDI unixlib
+ * (dlls/winecoreaudio.drv/coremidi.c in the Madeira Wine fork, LGPL):
  *
- * mmdevapi's DriverProc (wine/dlls/mmdevapi/main.c, DRV_LOAD) starts a
- * notify_thread whenever midi_init leaves its *err at DRV_SUCCESS, and that
- * thread is `while (1) { midi_notify_wait; if (quit) break; ... }`.
- * midi_notify_wait is defined to BLOCK until a notification arrives or the
- * driver is released -- winecoreaudio.drv and winealsa.drv both sit on a
- * condition variable in it.  A stub that returns instantly without setting
- * *quit turns that loop into a spin on an uninitialised `quit` and an
- * uninitialised `notify.send_notify`: on the device the thread named
- * "mmdevapi_midi_notify" held a whole core inside the dispatcher with a
- * garbage guest RIP, and the program it belonged to never left "starting".
+ *   - Sources (USB-MIDI, Bluetooth-MIDI, network MIDI) become Windows
+ *     MIDI-in devices; destinations become MIDI-out devices, preceded by
+ *     one built-in CoreAudio synth destination (MOD_SYNTH) so a DAW can
+ *     play the Windows default synth too.
+ *   - Input arrives on CoreMIDI's callback thread and is turned into
+ *     notify_context records (MIM_DATA / MIM_LONGDATA for SysEx buffers
+ *     queued with MIDM_ADDBUFFER) on a condition-variable ring that
+ *     midi_notify_wait blocks on, exactly as mmdevapi's notify_thread
+ *     expects. Returningquit is only ever set by midi_release.
+ *   - Enumeration happens in midi_init; a CoreMIDI client notify proc
+ *     flags hot-plug changes and the lists are rebuilt on the next
+ *     GETNUMDEVS when every device is closed.
  *
- * So each entry point now answers for itself:
- *   midi_init        -> DRV_FAILURE, so DRV_LOAD fails and the thread is
- *                       never created (winmm then reports no MIDI devices,
- *                       which is the truth; waveOut does not come through
- *                       here -- mmdevapi exports no wodMessage).
- *   midi_notify_wait -> quit = TRUE, so even a thread that does exist leaves
- *                       its loop on the first turn instead of spinning.
- *   mid/mod/aux msg  -> MMSYSERR_NOTSUPPORTED and send_notify = FALSE.
+ * The DRV_FAILURE behaviour this replaced is kept for the one case where
+ * CoreMIDI itself cannot be created: *err stays DRV_FAILURE and mmdevapi
+ * simply never starts its notify thread, as before.
  */
+#include <stddef.h>
+#include <CoreMIDI/CoreMIDI.h>
+#include <AudioUnit/AudioUnit.h>
+
+#define IOS_DRV_SUCCESS           1   /* mmsystem.h DRV_SUCCESS */
 #define IOS_DRV_FAILURE           0   /* mmsystem.h DRV_FAILURE */
-#define IOS_MMSYSERR_NOTSUPPORTED 8   /* mmsystem.h MMSYSERR_NOTSUPPORTED */
+#define IOS_MMSYSERR_NOERROR      0
+#define IOS_MMSYSERR_ERROR        1
+#define IOS_MMSYSERR_BADDEVICEID  2
+#define IOS_MMSYSERR_ALLOCATED    4
+#define IOS_MMSYSERR_NOTSUPPORTED 8
+#define IOS_MMSYSERR_INVALFLAG    10
+#define IOS_MMSYSERR_INVALPARAM   11
+#define IOS_MIDIERR_UNPREPARED    64  /* MIDIERR_BASE + 0 */
+#define IOS_MIDIERR_STILLPLAYING  65  /* MIDIERR_BASE + 1 */
+#define IOS_ERROR_RETRY           0x000047F4 /* winerror.h ERROR_RETRY */
+#define IOS_CALLBACK_TYPEMASK     0x00070000
+#define IOS_MHDR_DONE             0x00000001
+#define IOS_MHDR_PREPARED         0x00000002
+#define IOS_MHDR_INQUEUE          0x00000004
+#define IOS_MIM_OPEN              0x3C1
+#define IOS_MIM_CLOSE             0x3C2
+#define IOS_MIM_DATA              0x3C3
+#define IOS_MIM_LONGDATA          0x3C4
+#define IOS_MOM_OPEN              0x3C7
+#define IOS_MOM_CLOSE             0x3C8
+#define IOS_MOM_DONE              0x3C9
+#define IOS_MOD_MIDIPORT          1
+#define IOS_MOD_SYNTH             2
+#define IOS_MIDICAPS_VOLUME       0x0001
+#define IOS_DRVM_INIT             100
+#define IOS_DRVM_EXIT             101
+#define IOS_DRVM_DISABLE          102
+#define IOS_DRVM_ENABLE           103
+#define IOS_MODM_GETNUMDEVS       1
+#define IOS_MODM_GETDEVCAPS       2
+#define IOS_MODM_OPEN             3
+#define IOS_MODM_CLOSE            4
+#define IOS_MODM_PREPARE          5
+#define IOS_MODM_UNPREPARE        6
+#define IOS_MODM_DATA             7
+#define IOS_MODM_LONGDATA         8
+#define IOS_MODM_RESET            9
+#define IOS_MODM_GETVOLUME        10
+#define IOS_MODM_SETVOLUME        11
+#define IOS_MIDM_GETNUMDEVS       53
+#define IOS_MIDM_GETDEVCAPS       54
+#define IOS_MIDM_OPEN             55
+#define IOS_MIDM_CLOSE            56
+#define IOS_MIDM_PREPARE          57
+#define IOS_MIDM_UNPREPARE        58
+#define IOS_MIDM_ADDBUFFER        59
+#define IOS_MIDM_START            60
+#define IOS_MIDM_STOP             61
+#define IOS_MIDM_RESET            62
+#define IOS_MIDI_IO_STATUS        0x00000020
+#define IOS_MAXPNAMELEN           32
+#ifndef IOS_MIN
+#define IOS_MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
 
 struct ios_midi_init_params { UINT *err; };
 struct ios_midi_notify_wait_params { BOOL *quit; void *notify; };
@@ -2185,53 +2241,897 @@ struct ios_aux_message_params {
     UINT *err;
 };
 
-/* notify_context's first field is `BOOL send_notify` at offset 0 in both the
- * 64-bit and the 32-bit layout, so clearing it needs no other knowledge of
- * the struct and the same helper serves both tables. */
-static void ios_midi_clear_notify(void *notify)
+/* mmdevapi unixlib.h struct notify_context (64-bit layout). */
+struct ios_notify_context {
+    BOOL send_notify;
+    WORD dev_id;
+    WORD msg;
+    UINT_PTR param_1;
+    UINT_PTR param_2;
+    UINT_PTR callback;
+    UINT flags;
+    HANDLE device;
+    UINT_PTR instance;
+};
+
+/* mmsystem.h MIDIHDR (64-bit layout) and mmddk.h MIDIOPENDESC. The guest
+ * pointers in these are host pointers: on this port the guest shares the
+ * process, so the 64-bit code dereferences them directly, as Wine's own
+ * coremidi.c does. The WoW64 wrappers below convert. */
+struct ios_midihdr {
+    char *lpData;
+    DWORD dwBufferLength;
+    DWORD dwBytesRecorded;
+    UINT_PTR dwUser;
+    DWORD dwFlags;
+    struct ios_midihdr *lpNext;
+    UINT_PTR reserved;
+    DWORD dwOffset;
+    UINT_PTR dwReserved[8];
+};
+
+struct ios_midiopendesc {
+    HANDLE hMidi;
+    UINT_PTR dwCallback;
+    UINT_PTR dwInstance;
+    UINT_PTR dnDevNode;
+    DWORD cIds;
+    struct { DWORD dwStreamID; WORD wDeviceID; } rgIds;
+};
+
+/* mmsystem.h MIDIINCAPSW / MIDIOUTCAPSW (MAXPNAMELEN = 32). */
+struct ios_midiincapsw {
+    WORD wMid;
+    WORD wPid;
+    WORD vDriverVersion;
+    WCHAR szPname[IOS_MAXPNAMELEN];
+    DWORD dwSupport;
+};
+struct ios_midioutcapsw {
+    WORD wMid;
+    WORD wPid;
+    WORD vDriverVersion;
+    WCHAR szPname[IOS_MAXPNAMELEN];
+    WORD wTechnology;
+    WORD wVoices;
+    WORD wNotes;
+    WORD wChannelMask;
+    DWORD dwSupport;
+};
+
+struct ios_midi_dest {
+    AUGraph graph;          /* built-in synth only (dest 0) */
+    AudioUnit synth;
+    MIDIEndpointRef dest;
+    struct ios_midioutcapsw caps;
+    struct ios_midiopendesc midiDesc;
+    BYTE runningStatus;
+    WORD wFlags;
+};
+
+struct ios_midi_src {
+    MIDIEndpointRef source;
+    WORD wDevID;
+    int state;              /* 0 stopped, 1 recording, bit 2 = in SysEx */
+    struct ios_midiincapsw caps;
+    struct ios_midiopendesc midiDesc;
+    struct ios_midihdr *lpQueueHdr;
+    WORD wFlags;
+    UINT startTime;
+};
+
+static MIDIClientRef ios_midi_client;
+static MIDIPortRef ios_midi_out_port, ios_midi_in_port;
+static UINT ios_num_dests, ios_num_srcs;
+static struct ios_midi_dest *ios_dests;
+static struct ios_midi_src *ios_srcs;
+static volatile int ios_midi_dirty;   /* set by the CoreMIDI notify proc */
+
+static pthread_mutex_t ios_midi_in_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t ios_midi_notify_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ios_midi_notify_cond = PTHREAD_COND_INITIALIZER;
+static BOOL ios_midi_notify_quit;
+#define IOS_NOTIFY_BUFFER_SIZE (64 + 1)   /* + 1 for the sentinel */
+static struct ios_notify_context ios_midi_notify_buffer[IOS_NOTIFY_BUFFER_SIZE];
+static struct ios_notify_context *ios_midi_notify_read, *ios_midi_notify_write;
+
+static struct ios_notify_context *ios_midi_notify_next(struct ios_notify_context *notify)
 {
-    if (notify) *(BOOL *)notify = 0;
+    if (++notify >= ios_midi_notify_buffer + IOS_NOTIFY_BUFFER_SIZE)
+        notify = ios_midi_notify_buffer;
+    return notify;
+}
+
+static void ios_midi_notify_post(struct ios_notify_context *notify)
+{
+    pthread_mutex_lock(&ios_midi_notify_mutex);
+    if (notify) {
+        struct ios_notify_context *next = ios_midi_notify_next(ios_midi_notify_write);
+        if (next == ios_midi_notify_read)  /* full: drop the oldest */
+            ios_midi_notify_read = ios_midi_notify_next(ios_midi_notify_read);
+        *ios_midi_notify_write = *notify;
+        ios_midi_notify_write = next;
+    } else {
+        ios_midi_notify_quit = 1;
+    }
+    pthread_cond_signal(&ios_midi_notify_cond);
+    pthread_mutex_unlock(&ios_midi_notify_mutex);
+}
+
+static uint64_t ios_midi_time_ms(void)
+{
+    static mach_timebase_info_data_t timebase;
+    if (!timebase.denom) mach_timebase_info(&timebase);
+    return mach_absolute_time() / 1000000 * timebase.numer / timebase.denom;
+}
+
+static void ios_midi_set_in_notify(struct ios_notify_context *notify, struct ios_midi_src *src,
+                                   WORD dev_id, WORD msg, UINT_PTR param_1, UINT_PTR param_2)
+{
+    notify->send_notify = 1;
+    notify->dev_id = dev_id;
+    notify->msg = msg;
+    notify->param_1 = param_1;
+    notify->param_2 = param_2;
+    notify->callback = src->midiDesc.dwCallback;
+    notify->flags = src->wFlags;
+    notify->device = src->midiDesc.hMidi;
+    notify->instance = src->midiDesc.dwInstance;
+}
+
+static void ios_midi_set_out_notify(struct ios_notify_context *notify, struct ios_midi_dest *dest,
+                                    WORD dev_id, WORD msg, UINT_PTR param_1, UINT_PTR param_2)
+{
+    notify->send_notify = 1;
+    notify->dev_id = dev_id;
+    notify->msg = msg;
+    notify->param_1 = param_1;
+    notify->param_2 = param_2;
+    notify->callback = dest->midiDesc.dwCallback;
+    notify->flags = dest->wFlags;
+    notify->device = dest->midiDesc.hMidi;
+    notify->instance = dest->midiDesc.dwInstance;
+}
+
+/* CoreMIDI IO-thread callback: no Wine calls, no logging locks beyond the
+ * notify ring. Mirrors coremidi.c's process_*_packet. */
+static void ios_midi_process_sysex(struct ios_midi_src *src, MIDIPacket *packet)
+{
+    unsigned int pos = 0, len = packet->length, copy_len;
+    UINT current_time = (UINT)(ios_midi_time_ms() - src->startTime);
+    struct ios_notify_context notify;
+
+    src->state |= 2;
+    pthread_mutex_lock(&ios_midi_in_mutex);
+    while (len) {
+        struct ios_midihdr *hdr = src->lpQueueHdr;
+        if (!hdr) break;
+        copy_len = IOS_MIN(len, hdr->dwBufferLength - hdr->dwBytesRecorded);
+        memcpy(hdr->lpData + hdr->dwBytesRecorded, packet->data + pos, copy_len);
+        hdr->dwBytesRecorded += copy_len;
+        len -= copy_len;
+        pos += copy_len;
+        if ((hdr->dwBytesRecorded == hdr->dwBufferLength) ||
+            (*(BYTE *)(hdr->lpData + hdr->dwBytesRecorded - 1) == 0xf7)) {
+            src->lpQueueHdr = hdr->lpNext;
+            hdr->dwFlags &= ~IOS_MHDR_INQUEUE;
+            hdr->dwFlags |= IOS_MHDR_DONE;
+            ios_midi_set_in_notify(&notify, src, src->wDevID, IOS_MIM_LONGDATA, (UINT_PTR)hdr, current_time);
+            ios_midi_notify_post(&notify);
+            src->state &= ~2;
+        }
+    }
+    pthread_mutex_unlock(&ios_midi_in_mutex);
+}
+
+static void ios_midi_process_small(struct ios_midi_src *src, MIDIPacket *packet)
+{
+    UINT current_time = (UINT)(ios_midi_time_ms() - src->startTime), data;
+    struct ios_notify_context notify;
+    unsigned int pos = 0;
+
+    while (pos < packet->length) {
+        data = 0;
+        switch (packet->data[pos] & 0xf0) {
+        case 0xf0:
+            data = packet->data[pos];
+            pos++;
+            break;
+        case 0xc0:
+        case 0xd0:
+            if (pos + 1 >= packet->length) { pos = packet->length; break; }
+            data = (packet->data[pos + 1] << 8) | packet->data[pos];
+            pos += 2;
+            break;
+        default:
+            if (pos + 2 >= packet->length) { pos = packet->length; break; }
+            data = (packet->data[pos + 2] << 16) | (packet->data[pos + 1] << 8) | packet->data[pos];
+            pos += 3;
+            break;
+        }
+        if (pos > packet->length) break;
+        ios_midi_set_in_notify(&notify, src, src->wDevID, IOS_MIM_DATA, data, current_time);
+        ios_midi_notify_post(&notify);
+    }
+}
+
+static void ios_midi_read_proc(const MIDIPacketList *pktlist, void *refCon, void *connRefCon)
+{
+    MIDIPacket *packet = (MIDIPacket *)pktlist->packet;
+    WORD dev_id = *(WORD *)connRefCon;
+    struct ios_midi_src *src;
+    unsigned int i;
+
+    (void)refCon;
+    if (dev_id >= ios_num_srcs) return;
+    src = ios_srcs + dev_id;
+    if (src->state < 1) return;
+    for (i = 0; i < pktlist->numPackets; ++i) {
+        if (packet->length && (packet->data[0] == 0xf0 || src->state & 2))
+            ios_midi_process_sysex(src, packet);
+        else if (packet->length)
+            ios_midi_process_small(src, packet);
+        packet = MIDIPacketNext(packet);
+    }
+}
+
+static void ios_midi_client_notify(const MIDINotification *message, void *refCon)
+{
+    (void)message; (void)refCon;
+    ios_midi_dirty = 1;   /* hot-plug: rebuilt lazily on GETNUMDEVS */
+}
+
+static void ios_midi_fill_caps_name(WCHAR *dst, MIDIObjectRef object)
+{
+    CFStringRef cf = NULL;
+    dst[0] = 0;
+    if (!MIDIObjectGetStringProperty(object, kMIDIPropertyName, &cf) && cf) {
+        int len = IOS_MIN((int)CFStringGetLength(cf), IOS_MAXPNAMELEN - 1);
+        CFRange range = { 0, len };
+        CFStringGetCharacters(cf, range, dst);
+        dst[len] = 0;
+        CFRelease(cf);
+    }
+}
+
+/* One built-in synth destination (index 0), as in coremidi.c. */
+#define IOS_MAX_MIDI_SYNTHS 1
+
+static BOOL ios_midi_synth_create(AUGraph *graph, AudioUnit *synth)
+{
+    AudioComponentDescription desc;
+    AUNode synth_node, out_node;
+    OSStatus sc;
+
+    sc = NewAUGraph(graph);
+    if (sc != noErr) { fprintf(stderr, "[midi] NewAUGraph %d\n", (int)sc); return 0; }
+    desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+    desc.componentFlags = 0;
+    desc.componentFlagsMask = 0;
+    desc.componentType = kAudioUnitType_MusicDevice;
+    desc.componentSubType = kAudioUnitSubType_DLSSynth;
+    sc = AUGraphAddNode(*graph, &desc, &synth_node);
+    if (sc != noErr) { fprintf(stderr, "[midi] AUGraphAddNode synth %d\n", (int)sc); return 0; }
+    desc.componentType = kAudioUnitType_Output;
+    desc.componentSubType = kAudioUnitSubType_RemoteIO;   /* iOS output unit */
+    sc = AUGraphAddNode(*graph, &desc, &out_node);
+    if (sc != noErr) { fprintf(stderr, "[midi] AUGraphAddNode out %d\n", (int)sc); return 0; }
+    sc = AUGraphOpen(*graph);
+    if (sc != noErr) { fprintf(stderr, "[midi] AUGraphOpen %d\n", (int)sc); return 0; }
+    sc = AUGraphConnectNodeInput(*graph, synth_node, 0, out_node, 0);
+    if (sc != noErr) { fprintf(stderr, "[midi] AUGraphConnectNodeInput %d\n", (int)sc); return 0; }
+    sc = AUGraphNodeInfo(*graph, synth_node, 0, synth);
+    if (sc != noErr) { fprintf(stderr, "[midi] AUGraphNodeInfo %d\n", (int)sc); return 0; }
+    return 1;
+}
+
+static BOOL ios_midi_synth_init(AudioUnit synth, AUGraph graph)
+{
+    if (AUGraphInitialize(graph) != noErr) return 0;
+    if (AUGraphStart(graph) != noErr) return 0;
+    (void)synth;
+    return 1;
+}
+
+static BOOL ios_midi_synth_close(AUGraph graph)
+{
+    AUGraphStop(graph);
+    return DisposeAUGraph(graph) == noErr;
+}
+
+/* (Re)build ios_srcs/ios_dests from CoreMIDI. Called by midi_init and,
+ * when nothing is open, by the GETNUMDEVS handlers after a hot-plug. */
+static BOOL ios_midi_enumerate(void)
+{
+    CFStringRef name;
+    OSStatus sc;
+    UINT i;
+
+    if (ios_midi_client) { MIDIClientDispose(ios_midi_client); ios_midi_client = 0; }
+    free(ios_srcs); ios_srcs = NULL;
+    free(ios_dests); ios_dests = NULL;
+    ios_num_srcs = 0;
+    ios_num_dests = 0;
+    ios_midi_in_port = 0;
+    ios_midi_out_port = 0;
+
+    name = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("madeiraMIDIClient.%d"), getpid());
+    sc = MIDIClientCreate(name, ios_midi_client_notify, NULL, &ios_midi_client);
+    CFRelease(name);
+    if (sc) {
+        fprintf(stderr, "[midi] MIDIClientCreate %d (no MIDI backend)\n", (int)sc);
+        return 0;
+    }
+
+    ios_num_dests = IOS_MAX_MIDI_SYNTHS + MIDIGetNumberOfDestinations();
+    ios_num_srcs = (UINT)MIDIGetNumberOfSources();
+    ios_dests = calloc(ios_num_dests, sizeof(*ios_dests));
+    ios_srcs = ios_num_srcs ? calloc(ios_num_srcs, sizeof(*ios_srcs)) : NULL;
+    if (!ios_dests || (ios_num_srcs && !ios_srcs)) return 0;
+
+    if (ios_num_srcs) {
+        name = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("MadeiraInputPort.%u"), getpid());
+        MIDIInputPortCreate(ios_midi_client, name, ios_midi_read_proc, NULL, &ios_midi_in_port);
+        CFRelease(name);
+    }
+    if (ios_num_dests > IOS_MAX_MIDI_SYNTHS) {
+        name = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("MadeiraOutputPort.%u"), getpid());
+        MIDIOutputPortCreate(ios_midi_client, name, &ios_midi_out_port);
+        CFRelease(name);
+    }
+
+    for (i = 0; i < ios_num_srcs; i++) {
+        ios_srcs[i].wDevID = (WORD)i;
+        ios_srcs[i].source = MIDIGetSource(i);
+        ios_midi_fill_caps_name(ios_srcs[i].caps.szPname, ios_srcs[i].source);
+        if (ios_midi_in_port)
+            MIDIPortConnectSource(ios_midi_in_port, ios_srcs[i].source, &ios_srcs[i].wDevID);
+        ios_srcs[i].caps.wMid = 0x00FF;
+        ios_srcs[i].caps.wPid = 0x0001;
+        ios_srcs[i].caps.vDriverVersion = 0x0001;
+        ios_srcs[i].caps.dwSupport = 0;
+    }
+
+    for (i = 0; i < IOS_MAX_MIDI_SYNTHS; i++) {
+        static const WCHAR synth_name[] = {'C','o','r','e','A','u','d','i','o',' ','M','I','D','I',' ','S','y','n','t','h',' '};
+        memcpy(ios_dests[i].caps.szPname, synth_name, sizeof(synth_name));
+        ios_dests[i].caps.szPname[sizeof(synth_name) / sizeof(WCHAR)] = '1' + i;
+        ios_dests[i].caps.szPname[sizeof(synth_name) / sizeof(WCHAR) + 1] = 0;
+        ios_dests[i].caps.wTechnology = IOS_MOD_SYNTH;
+        ios_dests[i].caps.wChannelMask = 0xFFFF;
+        ios_dests[i].caps.wMid = 0x00FF;
+        ios_dests[i].caps.wPid = 0x0001;
+        ios_dests[i].caps.vDriverVersion = 0x0001;
+        ios_dests[i].caps.dwSupport = IOS_MIDICAPS_VOLUME;
+        ios_dests[i].caps.wVoices = 16;
+        ios_dests[i].caps.wNotes = 16;
+    }
+    for (i = IOS_MAX_MIDI_SYNTHS; i < ios_num_dests; i++) {
+        ios_dests[i].dest = MIDIGetDestination(i - IOS_MAX_MIDI_SYNTHS);
+        ios_midi_fill_caps_name(ios_dests[i].caps.szPname, ios_dests[i].dest);
+        ios_dests[i].caps.wTechnology = IOS_MOD_MIDIPORT;
+        ios_dests[i].caps.wChannelMask = 0xFFFF;
+        ios_dests[i].caps.wMid = 0x00FF;
+        ios_dests[i].caps.wPid = 0x0001;
+        ios_dests[i].caps.vDriverVersion = 0x0001;
+        ios_dests[i].caps.dwSupport = 0;
+        ios_dests[i].caps.wVoices = 0;
+        ios_dests[i].caps.wNotes = 0;
+    }
+    ios_midi_dirty = 0;
+    fprintf(stderr, "[midi] CoreMIDI: %u input(s), %u output(s) (+1 synth)\n",
+            ios_num_srcs, ios_num_dests - IOS_MAX_MIDI_SYNTHS);
+    return 1;
+}
+
+static BOOL ios_midi_any_open(void)
+{
+    UINT i;
+    for (i = 0; i < ios_num_srcs; i++) if (ios_srcs[i].midiDesc.hMidi) return 1;
+    for (i = 0; i < ios_num_dests; i++) if (ios_dests[i].midiDesc.hMidi) return 1;
+    return 0;
+}
+
+static void ios_midi_refresh_if_dirty(void)
+{
+    if (ios_midi_dirty && !ios_midi_any_open()) ios_midi_enumerate();
+}
+
+static NTSTATUS ios_midi_init(void *args)
+{
+    struct ios_midi_init_params *p = args;
+
+    pthread_mutex_lock(&ios_midi_notify_mutex);
+    ios_midi_notify_quit = 0;
+    ios_midi_notify_read = ios_midi_notify_write = ios_midi_notify_buffer;
+    pthread_mutex_unlock(&ios_midi_notify_mutex);
+
+    if (!ios_midi_enumerate()) {
+        if (p && p->err) *p->err = IOS_DRV_FAILURE;
+        return STATUS_SUCCESS;   /* mmdevapi starts no notify thread: as upstream */
+    }
+    if (p && p->err) *p->err = IOS_DRV_SUCCESS;
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS ios_midi_stub(void *args) {
-    /* midi_get_driver and midi_release: nothing to report, nothing to free. */
+    /* midi_get_driver: leave the WCHAR name empty -- mmdevapi then uses
+     * this same driver for MIDI, which is the point of this backend. */
     (void)args;
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS ios_midi_init(void *args) {
-    struct ios_midi_init_params *p = args;
-    static int said;
-    if (p && p->err) *p->err = IOS_DRV_FAILURE;
-    if (!said++)
-        fprintf(stderr, "[audio] midi_init -> DRV_FAILURE (no MIDI backend on this "
-                        "port; mmdevapi will not start its notify thread)\n");
+static NTSTATUS ios_midi_release(void *args)
+{
+    (void)args;
+    ios_midi_notify_post(NULL);          /* stop the notify_wait thread */
+    if (ios_midi_client) MIDIClientDispose(ios_midi_client);
+    ios_midi_client = 0;
+    ios_midi_in_port = 0;
+    ios_midi_out_port = 0;
+    free(ios_srcs); ios_srcs = NULL;
+    free(ios_dests); ios_dests = NULL;
+    ios_num_srcs = 0;
+    ios_num_dests = 0;
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS ios_midi_notify_wait(void *args) {
+static NTSTATUS ios_midi_notify_wait_impl(BOOL *quit, struct ios_notify_context *notify)
+{
+    pthread_mutex_lock(&ios_midi_notify_mutex);
+    while (!ios_midi_notify_quit && ios_midi_notify_read == ios_midi_notify_write)
+        pthread_cond_wait(&ios_midi_notify_cond, &ios_midi_notify_mutex);
+    *quit = ios_midi_notify_quit;
+    if (!ios_midi_notify_quit && notify) {
+        *notify = *ios_midi_notify_read;
+        ios_midi_notify_read = ios_midi_notify_next(ios_midi_notify_read);
+    }
+    pthread_mutex_unlock(&ios_midi_notify_mutex);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ios_midi_notify_wait(void *args)
+{
     struct ios_midi_notify_wait_params *p = args;
-    static int said;
-    if (p) {
-        if (p->quit) *p->quit = 1;
-        ios_midi_clear_notify(p->notify);
-    }
-    if (!said++)
-        fprintf(stderr, "[audio] midi_notify_wait -> quit=TRUE (there is nothing to "
-                        "wait for; returning without this is a busy loop)\n");
+    if (p && p->quit && p->notify)
+        return ios_midi_notify_wait_impl(p->quit, (struct ios_notify_context *)p->notify);
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS ios_midi_message(void *args) {
-    struct ios_midi_message_params *p = args;
-    static unsigned said;
-    if (p) {
-        if (p->err) *p->err = IOS_MMSYSERR_NOTSUPPORTED;
-        ios_midi_clear_notify(p->notify);
+/* ---- MIDI out ---- */
+
+static UINT ios_midi_out_open(WORD dev_id, struct ios_midiopendesc *desc, UINT flags,
+                              struct ios_notify_context *notify)
+{
+    struct ios_midi_dest *dest;
+
+    if (!desc) return IOS_MMSYSERR_INVALPARAM;
+    if (dev_id >= ios_num_dests) return IOS_MMSYSERR_BADDEVICEID;
+    dest = ios_dests + dev_id;
+    if (dest->midiDesc.hMidi) return IOS_MMSYSERR_ALLOCATED;
+    if ((flags & ~IOS_CALLBACK_TYPEMASK) != 0) return IOS_MMSYSERR_INVALFLAG;
+
+    if (dest->caps.wTechnology == IOS_MOD_SYNTH) {
+        if (!ios_midi_synth_create(&dest->graph, &dest->synth)) return IOS_MMSYSERR_ERROR;
+        if (!ios_midi_synth_init(dest->synth, dest->graph)) return IOS_MMSYSERR_ERROR;
     }
-    if (said++ < 8)
-        fprintf(stderr, "[audio] midi message msg=%u -> MMSYSERR_NOTSUPPORTED\n",
-                p ? p->msg : 0);
+    dest->runningStatus = 0;
+    dest->wFlags = (WORD)((flags & IOS_CALLBACK_TYPEMASK) >> 16);
+    dest->midiDesc = *desc;
+    ios_midi_set_out_notify(notify, dest, dev_id, IOS_MOM_OPEN, 0, 0);
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_out_close(WORD dev_id, struct ios_notify_context *notify)
+{
+    struct ios_midi_dest *dest;
+
+    if (dev_id >= ios_num_dests) return IOS_MMSYSERR_BADDEVICEID;
+    dest = ios_dests + dev_id;
+    if (dest->caps.wTechnology == IOS_MOD_SYNTH && dest->graph) ios_midi_synth_close(dest->graph);
+    dest->graph = 0;
+    dest->synth = 0;
+    ios_midi_set_out_notify(notify, dest, dev_id, IOS_MOM_CLOSE, 0, 0);
+    dest->midiDesc.hMidi = 0;
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static void ios_midi_send(MIDIEndpointRef dest, const UInt8 *buffer, unsigned len)
+{
+    Byte packet_buf[512];
+    MIDIPacketList *packet_list = (MIDIPacketList *)packet_buf;
+    MIDIPacket *packet = MIDIPacketListInit(packet_list);
+
+    if (len > sizeof(packet_buf) - 16) {   /* one packet per call here */
+        /* split long SysEx into <= 480-byte packets */
+        while (len) {
+            unsigned chunk = IOS_MIN(len, 480u);
+            packet = MIDIPacketListInit(packet_list);
+            packet = MIDIPacketListAdd(packet_list, sizeof(packet_buf), packet,
+                                       mach_absolute_time(), chunk, buffer);
+            if (packet) MIDISend(ios_midi_out_port, dest, packet_list);
+            buffer += chunk;
+            len -= chunk;
+        }
+        return;
+    }
+    packet = MIDIPacketListAdd(packet_list, sizeof(packet_buf), packet, mach_absolute_time(), len, buffer);
+    if (packet) MIDISend(ios_midi_out_port, dest, packet_list);
+}
+
+static UINT ios_midi_out_data(WORD dev_id, UINT data)
+{
+    struct ios_midi_dest *dest;
+    UInt8 bytes[3];
+    size_t count = sizeof(bytes);
+    OSStatus sc;
+
+    if (dev_id >= ios_num_dests) return IOS_MMSYSERR_BADDEVICEID;
+    dest = ios_dests + dev_id;
+
+    bytes[0] = data & 0xff;
+    if (bytes[0] & 0x80) {
+        bytes[1] = (data >> 8) & 0xff;
+        bytes[2] = (data >> 16) & 0xff;
+        if (bytes[0] < 0xF0) dest->runningStatus = bytes[0];
+        else if (bytes[0] <= 0xF7) dest->runningStatus = 0;
+    } else if (dest->runningStatus) {
+        bytes[0] = dest->runningStatus;
+        bytes[1] = data & 0xff;
+        bytes[2] = (data >> 8) & 0xff;
+    } else {
+        return IOS_MMSYSERR_NOERROR;
+    }
+
+    if (dest->caps.wTechnology == IOS_MOD_SYNTH) {
+        sc = MusicDeviceMIDIEvent(dest->synth, bytes[0], bytes[1], bytes[2], 0);
+        return sc == noErr ? IOS_MMSYSERR_NOERROR : IOS_MMSYSERR_ERROR;
+    }
+    switch (bytes[0] & 0xF0) {
+    case 0xC0:
+    case 0xD0:
+        count = 2;
+        break;
+    }
+    ios_midi_send(dest->dest, bytes, count);
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_out_long_data(WORD dev_id, struct ios_midihdr *hdr, UINT hdr_size,
+                                   struct ios_notify_context *notify)
+{
+    struct ios_midi_dest *dest;
+    OSStatus sc;
+
+    (void)hdr_size;
+    if (dev_id >= ios_num_dests) return IOS_MMSYSERR_BADDEVICEID;
+    if (!hdr) return IOS_MMSYSERR_INVALPARAM;
+    if (!hdr->lpData || !(hdr->dwFlags & IOS_MHDR_PREPARED)) return IOS_MIDIERR_UNPREPARED;
+    if (hdr->dwFlags & IOS_MHDR_INQUEUE) return IOS_MIDIERR_STILLPLAYING;
+
+    hdr->dwFlags &= ~IOS_MHDR_DONE;
+    hdr->dwFlags |= IOS_MHDR_INQUEUE;
+
+    dest = ios_dests + dev_id;
+    if (dest->caps.wTechnology == IOS_MOD_SYNTH) {
+        sc = MusicDeviceSysEx(dest->synth, (const UInt8 *)hdr->lpData, hdr->dwBufferLength);
+        if (sc != noErr) return IOS_MMSYSERR_ERROR;
+    } else if (dest->caps.wTechnology == IOS_MOD_MIDIPORT) {
+        ios_midi_send(dest->dest, (const UInt8 *)hdr->lpData, hdr->dwBufferLength);
+    }
+    dest->runningStatus = 0;
+    hdr->dwFlags &= ~IOS_MHDR_INQUEUE;
+    hdr->dwFlags |= IOS_MHDR_DONE;
+    ios_midi_set_out_notify(notify, dest, dev_id, IOS_MOM_DONE, (UINT_PTR)hdr, 0);
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_out_prepare(WORD dev_id, struct ios_midihdr *hdr, UINT hdr_size)
+{
+    (void)dev_id;
+    if (hdr_size < offsetof(struct ios_midihdr, dwOffset) || !hdr || !hdr->lpData)
+        return IOS_MMSYSERR_INVALPARAM;
+    if (hdr->dwFlags & IOS_MHDR_PREPARED) return IOS_MMSYSERR_NOERROR;
+    hdr->lpNext = 0;
+    hdr->dwFlags |= IOS_MHDR_PREPARED;
+    hdr->dwFlags &= ~(IOS_MHDR_DONE | IOS_MHDR_INQUEUE);
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_out_unprepare(WORD dev_id, struct ios_midihdr *hdr, UINT hdr_size)
+{
+    (void)dev_id;
+    if (hdr_size < offsetof(struct ios_midihdr, dwOffset) || !hdr || !hdr->lpData)
+        return IOS_MMSYSERR_INVALPARAM;
+    if (!(hdr->dwFlags & IOS_MHDR_PREPARED)) return IOS_MMSYSERR_NOERROR;
+    if (hdr->dwFlags & IOS_MHDR_INQUEUE) return IOS_MIDIERR_STILLPLAYING;
+    hdr->dwFlags &= ~IOS_MHDR_PREPARED;
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_out_get_devcaps(WORD dev_id, struct ios_midioutcapsw *caps, UINT size)
+{
+    if (!caps) return IOS_MMSYSERR_INVALPARAM;
+    if (dev_id >= ios_num_dests) return IOS_MMSYSERR_BADDEVICEID;
+    memcpy(caps, &ios_dests[dev_id].caps, IOS_MIN(size, sizeof(*caps)));
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_out_get_volume(WORD dev_id, UINT *volume)
+{
+    float left;
+
+    if (dev_id >= ios_num_dests) return IOS_MMSYSERR_BADDEVICEID;
+    if (!volume) return IOS_MMSYSERR_INVALPARAM;
+    if (ios_dests[dev_id].caps.wTechnology == IOS_MOD_SYNTH) {
+        AudioUnitGetParameter(ios_dests[dev_id].synth, kHALOutputParam_Volume,
+                              kAudioUnitParameterFlag_Output, 0, &left);
+        *volume = (WORD)(left * 0xffff) + ((WORD)(left * 0xffff) << 16);
+        return IOS_MMSYSERR_NOERROR;
+    }
+    return IOS_MMSYSERR_NOTSUPPORTED;
+}
+
+static UINT ios_midi_out_set_volume(WORD dev_id, UINT volume)
+{
+    float left, right;
+
+    if (dev_id >= ios_num_dests) return IOS_MMSYSERR_BADDEVICEID;
+    if (ios_dests[dev_id].caps.wTechnology == IOS_MOD_SYNTH) {
+        left = (volume & 0xffff) / 65535.0f;
+        right = ((volume >> 16) & 0xffff) / 65535.0f;
+        AudioUnitSetParameter(ios_dests[dev_id].synth, kHALOutputParam_Volume,
+                              kAudioUnitParameterFlag_Output, 0, fmaxf(left, right), 0);
+        return IOS_MMSYSERR_NOERROR;
+    }
+    return IOS_MMSYSERR_NOTSUPPORTED;
+}
+
+static UINT ios_midi_out_reset(WORD dev_id)
+{
+    unsigned chn;
+
+    if (dev_id >= ios_num_dests) return IOS_MMSYSERR_BADDEVICEID;
+    if (ios_dests[dev_id].caps.wTechnology == IOS_MOD_SYNTH) {
+        for (chn = 0; chn < 16; chn++) {
+            MusicDeviceMIDIEvent(ios_dests[dev_id].synth, 0xB0 | chn, 0x7B, 0, 0);
+            MusicDeviceMIDIEvent(ios_dests[dev_id].synth, 0xB0 | chn, 0x79, 0, 0);
+        }
+    }
+    ios_dests[dev_id].runningStatus = 0;
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static NTSTATUS ios_midi_out_message(void *args)
+{
+    struct ios_midi_message_params *params = args;
+    struct ios_notify_context *notify = (struct ios_notify_context *)params->notify;
+
+    if (notify) notify->send_notify = 0;
+    switch (params->msg) {
+    case IOS_DRVM_INIT:
+    case IOS_DRVM_EXIT:
+    case IOS_DRVM_ENABLE:
+    case IOS_DRVM_DISABLE:
+        *params->err = IOS_MMSYSERR_NOERROR;
+        break;
+    case IOS_MODM_OPEN:
+        *params->err = ios_midi_out_open(params->dev_id, (struct ios_midiopendesc *)params->param_1, params->param_2, notify);
+        break;
+    case IOS_MODM_CLOSE:
+        *params->err = ios_midi_out_close(params->dev_id, notify);
+        break;
+    case IOS_MODM_DATA:
+        *params->err = ios_midi_out_data(params->dev_id, params->param_1);
+        break;
+    case IOS_MODM_LONGDATA:
+        *params->err = ios_midi_out_long_data(params->dev_id, (struct ios_midihdr *)params->param_1, params->param_2, notify);
+        break;
+    case IOS_MODM_PREPARE:
+        *params->err = ios_midi_out_prepare(params->dev_id, (struct ios_midihdr *)params->param_1, params->param_2);
+        break;
+    case IOS_MODM_UNPREPARE:
+        *params->err = ios_midi_out_unprepare(params->dev_id, (struct ios_midihdr *)params->param_1, params->param_2);
+        break;
+    case IOS_MODM_GETDEVCAPS:
+        *params->err = ios_midi_out_get_devcaps(params->dev_id, (struct ios_midioutcapsw *)params->param_1, params->param_2);
+        break;
+    case IOS_MODM_GETNUMDEVS:
+        ios_midi_refresh_if_dirty();
+        *params->err = ios_num_dests;
+        break;
+    case IOS_MODM_GETVOLUME:
+        *params->err = ios_midi_out_get_volume(params->dev_id, (UINT *)params->param_1);
+        break;
+    case IOS_MODM_SETVOLUME:
+        *params->err = ios_midi_out_set_volume(params->dev_id, params->param_1);
+        break;
+    case IOS_MODM_RESET:
+        *params->err = ios_midi_out_reset(params->dev_id);
+        break;
+    default:
+        *params->err = IOS_MMSYSERR_NOTSUPPORTED;
+        break;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* ---- MIDI in ---- */
+
+static UINT ios_midi_in_open(WORD dev_id, struct ios_midiopendesc *desc, UINT flags,
+                             struct ios_notify_context *notify)
+{
+    struct ios_midi_src *src;
+
+    if (!desc) return IOS_MMSYSERR_INVALPARAM;
+    if (dev_id >= ios_num_srcs) return IOS_MMSYSERR_BADDEVICEID;
+    src = ios_srcs + dev_id;
+    if (src->midiDesc.hMidi) return IOS_MMSYSERR_ALLOCATED;
+    if (flags & IOS_MIDI_IO_STATUS) flags &= ~IOS_MIDI_IO_STATUS;
+    if (flags & ~IOS_CALLBACK_TYPEMASK) return IOS_MMSYSERR_INVALFLAG;
+
+    src->wFlags = (WORD)((flags & IOS_CALLBACK_TYPEMASK) >> 16);
+    src->lpQueueHdr = NULL;
+    src->midiDesc = *desc;
+    src->startTime = 0;
+    src->state = 0;
+    ios_midi_set_in_notify(notify, src, dev_id, IOS_MIM_OPEN, 0, 0);
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_in_close(WORD dev_id, struct ios_notify_context *notify)
+{
+    struct ios_midi_src *src;
+
+    if (dev_id >= ios_num_srcs) return IOS_MMSYSERR_BADDEVICEID;
+    src = ios_srcs + dev_id;
+    if (!src->midiDesc.hMidi) return IOS_MMSYSERR_ERROR;
+    if (src->lpQueueHdr) return IOS_MIDIERR_STILLPLAYING;
+    ios_midi_set_in_notify(notify, src, dev_id, IOS_MIM_CLOSE, 0, 0);
+    src->midiDesc.hMidi = 0;
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_in_add_buffer(WORD dev_id, struct ios_midihdr *hdr, UINT hdr_size)
+{
+    struct ios_midihdr **next;
+
+    if (dev_id >= ios_num_srcs) return IOS_MMSYSERR_BADDEVICEID;
+    if (!hdr || hdr_size < offsetof(struct ios_midihdr, dwOffset) || !hdr->dwBufferLength)
+        return IOS_MMSYSERR_INVALPARAM;
+    if (hdr->dwFlags & IOS_MHDR_INQUEUE) return IOS_MIDIERR_STILLPLAYING;
+    if (!(hdr->dwFlags & IOS_MHDR_PREPARED)) return IOS_MIDIERR_UNPREPARED;
+
+    hdr->dwFlags &= ~IOS_MHDR_DONE;
+    hdr->dwFlags |= IOS_MHDR_INQUEUE;
+    hdr->dwBytesRecorded = 0;
+    hdr->lpNext = NULL;
+
+    pthread_mutex_lock(&ios_midi_in_mutex);
+    next = &ios_srcs[dev_id].lpQueueHdr;
+    while (*next) next = &(*next)->lpNext;
+    *next = hdr;
+    pthread_mutex_unlock(&ios_midi_in_mutex);
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_in_prepare(WORD dev_id, struct ios_midihdr *hdr, UINT hdr_size)
+{
+    (void)dev_id;
+    if (hdr_size < offsetof(struct ios_midihdr, dwOffset) || !hdr || !hdr->lpData)
+        return IOS_MMSYSERR_INVALPARAM;
+    if (hdr->dwFlags & IOS_MHDR_PREPARED) return IOS_MMSYSERR_NOERROR;
+    hdr->lpNext = NULL;
+    hdr->dwFlags |= IOS_MHDR_PREPARED;
+    hdr->dwFlags &= ~(IOS_MHDR_DONE | IOS_MHDR_INQUEUE);
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_in_unprepare(WORD dev_id, struct ios_midihdr *hdr, UINT hdr_size)
+{
+    (void)dev_id;
+    if (hdr_size < offsetof(struct ios_midihdr, dwOffset) || !hdr || !hdr->lpData)
+        return IOS_MMSYSERR_INVALPARAM;
+    if (!(hdr->dwFlags & IOS_MHDR_PREPARED)) return IOS_MMSYSERR_NOERROR;
+    if (hdr->dwFlags & IOS_MHDR_INQUEUE) return IOS_MIDIERR_STILLPLAYING;
+    hdr->dwFlags &= ~IOS_MHDR_PREPARED;
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_in_get_devcaps(WORD dev_id, struct ios_midiincapsw *caps, UINT size)
+{
+    if (!caps) return IOS_MMSYSERR_INVALPARAM;
+    if (dev_id >= ios_num_srcs) return IOS_MMSYSERR_BADDEVICEID;
+    memcpy(caps, &ios_srcs[dev_id].caps, IOS_MIN(size, sizeof(*caps)));
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_in_start(WORD dev_id)
+{
+    if (dev_id >= ios_num_srcs) return IOS_MMSYSERR_BADDEVICEID;
+    ios_srcs[dev_id].state = 1;
+    ios_srcs[dev_id].startTime = (UINT)ios_midi_time_ms();
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_in_stop(WORD dev_id)
+{
+    if (dev_id >= ios_num_srcs) return IOS_MMSYSERR_BADDEVICEID;
+    ios_srcs[dev_id].state = 0;
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_midi_in_reset(WORD dev_id, struct ios_notify_context *notify)
+{
+    UINT err = IOS_MMSYSERR_NOERROR;
+    struct ios_midi_src *src;
+    struct ios_midihdr *hdr;
+
+    if (dev_id >= ios_num_srcs) return IOS_MMSYSERR_BADDEVICEID;
+    src = ios_srcs + dev_id;
+
+    pthread_mutex_lock(&ios_midi_in_mutex);
+    if (src->lpQueueHdr) {
+        hdr = src->lpQueueHdr;
+        src->lpQueueHdr = hdr->lpNext;
+        hdr->dwFlags &= ~IOS_MHDR_INQUEUE;
+        hdr->dwFlags |= IOS_MHDR_DONE;
+        ios_midi_set_in_notify(notify, src, dev_id, IOS_MIM_LONGDATA, (UINT_PTR)hdr,
+                               (UINT)(ios_midi_time_ms() - src->startTime));
+        if (src->lpQueueHdr) err = IOS_ERROR_RETRY;
+    }
+    pthread_mutex_unlock(&ios_midi_in_mutex);
+    return err;
+}
+
+static NTSTATUS ios_midi_in_message(void *args)
+{
+    struct ios_midi_message_params *params = args;
+    struct ios_notify_context *notify = (struct ios_notify_context *)params->notify;
+
+    if (notify) notify->send_notify = 0;
+    switch (params->msg) {
+    case IOS_DRVM_INIT:
+    case IOS_DRVM_EXIT:
+    case IOS_DRVM_ENABLE:
+    case IOS_DRVM_DISABLE:
+        *params->err = IOS_MMSYSERR_NOERROR;
+        break;
+    case IOS_MIDM_OPEN:
+        *params->err = ios_midi_in_open(params->dev_id, (struct ios_midiopendesc *)params->param_1, params->param_2, notify);
+        break;
+    case IOS_MIDM_CLOSE:
+        *params->err = ios_midi_in_close(params->dev_id, notify);
+        break;
+    case IOS_MIDM_ADDBUFFER:
+        *params->err = ios_midi_in_add_buffer(params->dev_id, (struct ios_midihdr *)params->param_1, params->param_2);
+        break;
+    case IOS_MIDM_PREPARE:
+        *params->err = ios_midi_in_prepare(params->dev_id, (struct ios_midihdr *)params->param_1, params->param_2);
+        break;
+    case IOS_MIDM_UNPREPARE:
+        *params->err = ios_midi_in_unprepare(params->dev_id, (struct ios_midihdr *)params->param_1, params->param_2);
+        break;
+    case IOS_MIDM_GETDEVCAPS:
+        *params->err = ios_midi_in_get_devcaps(params->dev_id, (struct ios_midiincapsw *)params->param_1, params->param_2);
+        break;
+    case IOS_MIDM_GETNUMDEVS:
+        ios_midi_refresh_if_dirty();
+        *params->err = ios_num_srcs;
+        break;
+    case IOS_MIDM_START:
+        *params->err = ios_midi_in_start(params->dev_id);
+        break;
+    case IOS_MIDM_STOP:
+        *params->err = ios_midi_in_stop(params->dev_id);
+        break;
+    case IOS_MIDM_RESET:
+        *params->err = ios_midi_in_reset(params->dev_id, notify);
+        break;
+    default:
+        *params->err = IOS_MMSYSERR_NOTSUPPORTED;
+        break;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -2278,11 +3178,11 @@ const void *audio_null_ios_unix_call_funcs[] = {
     ios_test_connect,                  /* test_connect */
     ios_is_started,                    /* is_started */
     ios_get_prop_value,                /* get_prop_value */
-    ios_midi_stub,                     /* midi_get_driver */
+    ios_midi_stub,                     /* midi_get_driver (leaves name empty) */
     ios_midi_init,                     /* midi_init */
-    ios_midi_stub,                     /* midi_release   (args == NULL) */
-    ios_midi_message,                  /* midi_out_message */
-    ios_midi_message,                  /* midi_in_message */
+    ios_midi_release,                  /* midi_release */
+    ios_midi_out_message,              /* midi_out_message */
+    ios_midi_in_message,               /* midi_in_message */
     ios_midi_notify_wait,              /* midi_notify_wait */
     ios_aux_message,                   /* aux_message */
 };
@@ -2290,7 +3190,81 @@ const void *audio_null_ios_unix_call_funcs[] = {
 /* The MIDI/aux blocks carry pointers too, and a 32-bit mmdevapi builds them
  * with 4-byte UINT_PTRs, so the 64-bit entries above would write *err and
  * *quit at the wrong offsets -- and *quit not landing where notify_thread
- * reads it is precisely the spin this file is fixing. */
+ * reads it is precisely the spin the old stub section fixed. The WoW64
+ * entries therefore convert: open descriptors and MIDIHDRs are rebuilt in
+ * native layout (for input buffers a calloc'd shadow header keeps the
+ * 32-bit guest address in dwReserved[7] for the MIM_LONGDATA notify), and
+ * notify_context is repacked field by field. Adapted from Wine's
+ * coremidi.c WoW64 half, with ios_wow_host_ptr as the address conversion. */
+struct ios_midi_hdr32 {
+    PTR32 lpData;
+    UINT dwBufferLength;
+    UINT dwBytesRecorded;
+    UINT dwUser;
+    UINT dwFlags;
+    PTR32 lpNext;
+    UINT reserved;
+    UINT dwOffset;
+    UINT dwReserved[8];
+};
+struct ios_notify_context32 {
+    BOOL send_notify;
+    WORD dev_id;
+    WORD msg;
+    UINT param_1;
+    UINT param_2;
+    UINT callback;
+    UINT flags;
+    PTR32 device;
+    UINT instance;
+};
+struct ios_midi_open_desc32 {
+    PTR32 hMidi;
+    UINT dwCallback;
+    UINT dwInstance;
+    UINT dnDevNode;
+    UINT cIds;
+    struct { UINT dwStreamID; WORD wDeviceID; } rgIds;
+};
+
+static struct ios_midi_hdr32 *ios_midi_hdr32_host(UINT_PTR guest_va)
+{
+    return (struct ios_midi_hdr32 *)ios_wow_host_ptr((uint32_t)guest_va);
+}
+
+static void ios_midi_notify_to32(struct ios_notify_context32 *dst, const struct ios_notify_context *src)
+{
+    dst->send_notify = src->send_notify;
+    dst->dev_id = src->dev_id;
+    dst->msg = src->msg;
+    dst->param_1 = (UINT)src->param_1;
+    dst->param_2 = (UINT)src->param_2;
+    dst->callback = (UINT)src->callback;
+    dst->flags = src->flags;
+    dst->device = (PTR32)(UINT_PTR)src->device;
+    dst->instance = (UINT)src->instance;
+}
+
+/* Deliver a native notify (possibly carrying a shadow MIDIHDR for a
+ * WoW64 input buffer) into the 32-bit context; frees the shadow. */
+static void ios_midi_notify32_deliver(struct ios_notify_context32 *notify32,
+                                      struct ios_notify_context *notify)
+{
+    ios_midi_notify_to32(notify32, notify);
+    if (notify->msg == IOS_MIM_LONGDATA) {
+        struct ios_midihdr *hdr = (struct ios_midihdr *)notify->param_1;
+        struct ios_midi_hdr32 *hdr32;
+        if (!hdr) return;
+        notify32->param_1 = (UINT)hdr->dwReserved[7];
+        hdr32 = ios_midi_hdr32_host((UINT_PTR)notify32->param_1);
+        if (hdr32) {
+            hdr32->dwBytesRecorded = hdr->dwBytesRecorded;
+            hdr32->dwFlags = hdr->dwFlags;
+        }
+        free(hdr);
+    }
+}
+
 static NTSTATUS ios_wow64_midi_init(void *args)
 {
     struct { PTR32 err; } *params32 = args;
@@ -2303,34 +3277,199 @@ static NTSTATUS ios_wow64_midi_init(void *args)
 static NTSTATUS ios_wow64_midi_notify_wait(void *args)
 {
     struct { PTR32 quit; PTR32 notify; } *params32 = args;
-    struct ios_midi_notify_wait_params params = {
-        .quit = ios_wow_host_ptr(params32->quit),
-        .notify = ios_wow_host_ptr(params32->notify),
-    };
-    return ios_midi_notify_wait(&params);
+    struct ios_notify_context32 *notify32 = ios_wow_host_ptr(params32->notify);
+    struct ios_notify_context notify;
+    BOOL quit = 0;
+
+    if (notify32) notify32->send_notify = 0;
+    ios_midi_notify_wait_impl(&quit, &notify);
+    if (params32->quit) *(BOOL *)ios_wow_host_ptr(params32->quit) = quit;
+    if (!quit && notify.send_notify && notify32)
+        ios_midi_notify32_deliver(notify32, &notify);
+    return STATUS_SUCCESS;
 }
 
-static NTSTATUS ios_wow64_midi_message(void *args)
+static UINT ios_wow64_midi_hdr_prepare(struct ios_midi_hdr32 *hdr, UINT hdr_size, int is_out)
 {
-    struct {
-        UINT dev_id;
-        UINT msg;
-        PTR32 user;
-        PTR32 param_1;
-        PTR32 param_2;
-        PTR32 err;
-        PTR32 notify;
-    } *params32 = args;
-    struct ios_midi_message_params params = {
-        .dev_id = params32->dev_id,
-        .msg = params32->msg,
-        .user = params32->user,
-        .param_1 = params32->param_1,
-        .param_2 = params32->param_2,
-        .err = ios_wow_host_ptr(params32->err),
-        .notify = ios_wow_host_ptr(params32->notify),
-    };
-    return ios_midi_message(&params);
+    (void)is_out;
+    if (hdr_size < offsetof(struct ios_midi_hdr32, dwOffset) || !hdr || !hdr->lpData)
+        return IOS_MMSYSERR_INVALPARAM;
+    if (hdr->dwFlags & IOS_MHDR_PREPARED) return IOS_MMSYSERR_NOERROR;
+    hdr->lpNext = 0;
+    hdr->dwFlags |= IOS_MHDR_PREPARED;
+    hdr->dwFlags &= ~(IOS_MHDR_DONE | IOS_MHDR_INQUEUE);
+    return IOS_MMSYSERR_NOERROR;
+}
+
+static UINT ios_wow64_midi_hdr_unprepare(struct ios_midi_hdr32 *hdr, UINT hdr_size, int is_out)
+{
+    (void)is_out;
+    if (hdr_size < offsetof(struct ios_midi_hdr32, dwOffset) || !hdr || !hdr->lpData)
+        return IOS_MMSYSERR_INVALPARAM;
+    if (!(hdr->dwFlags & IOS_MHDR_PREPARED)) return IOS_MMSYSERR_NOERROR;
+    if (hdr->dwFlags & IOS_MHDR_INQUEUE) return IOS_MIDIERR_STILLPLAYING;
+    hdr->dwFlags &= ~IOS_MHDR_PREPARED;
+    return IOS_MMSYSERR_NOERROR;
+}
+
+struct ios_wow64_midi_params32 {
+    UINT dev_id;
+    UINT msg;
+    PTR32 user;
+    PTR32 param_1;
+    PTR32 param_2;
+    PTR32 err;
+    PTR32 notify;
+};
+
+static NTSTATUS ios_wow64_midi_out_message(void *args)
+{
+    struct ios_wow64_midi_params32 *params32 = args;
+    struct ios_notify_context32 *notify32 = ios_wow_host_ptr(params32->notify);
+    struct ios_midi_open_desc32 *desc32;
+    struct ios_midi_hdr32 *hdr32;
+    struct ios_notify_context notify;
+    struct ios_midiopendesc open_desc;
+    struct ios_midihdr hdr;
+    struct ios_midi_message_params params;
+    UINT *err = ios_wow_host_ptr(params32->err);
+
+    memset(&notify, 0, sizeof(notify));
+    memset(&open_desc, 0, sizeof(open_desc));
+    memset(&hdr, 0, sizeof(hdr));
+    params.dev_id = params32->dev_id;
+    params.msg = params32->msg;
+    params.user = params32->user;
+    params.param_1 = params32->param_1;
+    params.param_2 = params32->param_2;
+    params.err = err;
+    params.notify = &notify;
+    if (notify32) notify32->send_notify = 0;
+
+    switch (params32->msg) {
+    case IOS_MODM_OPEN:
+        desc32 = ios_wow_host_ptr(params32->param_1);
+        if (!desc32) { *err = IOS_MMSYSERR_INVALPARAM; return STATUS_SUCCESS; }
+        open_desc.hMidi = (HANDLE)(UINT_PTR)desc32->hMidi;
+        open_desc.dwCallback = desc32->dwCallback;
+        open_desc.dwInstance = desc32->dwInstance;
+        open_desc.dnDevNode = desc32->dnDevNode;
+        open_desc.cIds = desc32->cIds;
+        open_desc.rgIds.dwStreamID = desc32->rgIds.dwStreamID;
+        open_desc.rgIds.wDeviceID = desc32->rgIds.wDeviceID;
+        params.param_1 = (UINT_PTR)&open_desc;
+        break;
+    case IOS_MODM_LONGDATA:
+        hdr32 = ios_midi_hdr32_host(params32->param_1);
+        if (!hdr32) { *err = IOS_MMSYSERR_INVALPARAM; return STATUS_SUCCESS; }
+        hdr.lpData = ios_wow_host_ptr(hdr32->lpData);
+        hdr.dwBufferLength = hdr32->dwBufferLength;
+        hdr.dwFlags = hdr32->dwFlags;
+        params.param_1 = (UINT_PTR)&hdr;
+        params.param_2 = sizeof(hdr);
+        break;
+    case IOS_MODM_PREPARE:
+        *err = ios_wow64_midi_hdr_prepare(ios_midi_hdr32_host(params32->param_1), params32->param_2, 1);
+        return STATUS_SUCCESS;
+    case IOS_MODM_UNPREPARE:
+        *err = ios_wow64_midi_hdr_unprepare(ios_midi_hdr32_host(params32->param_1), params32->param_2, 1);
+        return STATUS_SUCCESS;
+    case IOS_MODM_GETDEVCAPS:
+    case IOS_MODM_GETVOLUME:
+        /* caps and volume layouts carry no pointers: guest VA is host VA. */
+        params.param_1 = (UINT_PTR)ios_wow_host_ptr(params32->param_1);
+        break;
+    }
+
+    ios_midi_out_message(&params);
+
+    if (params32->msg == IOS_MODM_LONGDATA) {
+        hdr32 = ios_midi_hdr32_host(params32->param_1);
+        if (hdr32) hdr32->dwFlags = hdr.dwFlags;
+    }
+    if (notify.send_notify && notify32) {
+        ios_midi_notify_to32(notify32, &notify);
+        if (notify.msg == IOS_MOM_DONE)
+            notify32->param_1 = params32->param_1;   /* restore the 32-bit hdr */
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS ios_wow64_midi_in_message(void *args)
+{
+    struct ios_wow64_midi_params32 *params32 = args;
+    struct ios_notify_context32 *notify32 = ios_wow_host_ptr(params32->notify);
+    struct ios_midi_open_desc32 *desc32;
+    struct ios_midi_hdr32 *hdr32;
+    struct ios_notify_context notify;
+    struct ios_midiopendesc open_desc;
+    struct ios_midihdr *hdr = NULL;
+    struct ios_midi_message_params params;
+    UINT *err = ios_wow_host_ptr(params32->err);
+
+    memset(&notify, 0, sizeof(notify));
+    memset(&open_desc, 0, sizeof(open_desc));
+    params.dev_id = params32->dev_id;
+    params.msg = params32->msg;
+    params.user = params32->user;
+    params.param_1 = params32->param_1;
+    params.param_2 = params32->param_2;
+    params.err = err;
+    params.notify = &notify;
+    if (notify32) notify32->send_notify = 0;
+
+    switch (params32->msg) {
+    case IOS_MIDM_OPEN:
+        desc32 = ios_wow_host_ptr(params32->param_1);
+        if (!desc32) { *err = IOS_MMSYSERR_INVALPARAM; return STATUS_SUCCESS; }
+        open_desc.hMidi = (HANDLE)(UINT_PTR)desc32->hMidi;
+        open_desc.dwCallback = desc32->dwCallback;
+        open_desc.dwInstance = desc32->dwInstance;
+        open_desc.dnDevNode = desc32->dnDevNode;
+        open_desc.cIds = desc32->cIds;
+        open_desc.rgIds.dwStreamID = desc32->rgIds.dwStreamID;
+        open_desc.rgIds.wDeviceID = desc32->rgIds.wDeviceID;
+        params.param_1 = (UINT_PTR)&open_desc;
+        break;
+    case IOS_MIDM_ADDBUFFER:
+        hdr32 = ios_midi_hdr32_host(params32->param_1);
+        if (!hdr32) { *err = IOS_MMSYSERR_INVALPARAM; return STATUS_SUCCESS; }
+        hdr = calloc(1, sizeof(*hdr));
+        if (!hdr) { *err = IOS_MMSYSERR_ERROR; return STATUS_SUCCESS; }
+        hdr->lpData = ios_wow_host_ptr(hdr32->lpData);
+        hdr->dwBufferLength = hdr32->dwBufferLength;
+        hdr->dwFlags = hdr32->dwFlags;
+        hdr->dwReserved[7] = params32->param_1;   /* keep hdr32 for MIM_LONGDATA */
+        params.param_1 = (UINT_PTR)hdr;
+        params.param_2 = sizeof(*hdr);
+        break;
+    case IOS_MIDM_PREPARE:
+        *err = ios_wow64_midi_hdr_prepare(ios_midi_hdr32_host(params32->param_1), params32->param_2, 0);
+        return STATUS_SUCCESS;
+    case IOS_MIDM_UNPREPARE:
+        *err = ios_wow64_midi_hdr_unprepare(ios_midi_hdr32_host(params32->param_1), params32->param_2, 0);
+        return STATUS_SUCCESS;
+    case IOS_MIDM_GETDEVCAPS:
+        params.param_1 = (UINT_PTR)ios_wow_host_ptr(params32->param_1);
+        break;
+    }
+
+    ios_midi_in_message(&params);
+
+    if (params32->msg == IOS_MIDM_ADDBUFFER) {
+        hdr32 = ios_midi_hdr32_host(params32->param_1);
+        if (!*err && hdr32 && hdr) {
+            hdr32->dwFlags = hdr->dwFlags;
+            hdr32->dwBytesRecorded = hdr->dwBytesRecorded;
+            hdr32->lpNext = 0;
+        } else if (hdr) {
+            free(hdr);
+            hdr = NULL;
+        }
+    }
+    if (notify.send_notify && notify32)
+        ios_midi_notify32_deliver(notify32, &notify);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS ios_wow64_aux_message(void *args)
@@ -2823,9 +3962,9 @@ const void *audio_null_ios_unix_call_wow64_funcs[] = {
     ios_wow64_get_prop_value,          /* get_prop_value */
     ios_midi_stub,                     /* midi_get_driver (ignores args) */
     ios_wow64_midi_init,               /* midi_init */
-    ios_midi_stub,                     /* midi_release    (args == NULL) */
-    ios_wow64_midi_message,            /* midi_out_message */
-    ios_wow64_midi_message,            /* midi_in_message */
+    ios_midi_release,                  /* midi_release    (args == NULL) */
+    ios_wow64_midi_out_message,        /* midi_out_message */
+    ios_wow64_midi_in_message,         /* midi_in_message */
     ios_wow64_midi_notify_wait,        /* midi_notify_wait */
     ios_wow64_aux_message,             /* aux_message */
 };
