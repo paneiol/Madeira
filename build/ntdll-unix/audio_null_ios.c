@@ -2512,7 +2512,7 @@ static BOOL ios_midi_synth_create(AUGraph *graph, AudioUnit *synth)
     desc.componentFlags = 0;
     desc.componentFlagsMask = 0;
     desc.componentType = kAudioUnitType_MusicDevice;
-    desc.componentSubType = kAudioUnitSubType_DLSSynth;
+    desc.componentSubType = kAudioUnitSubType_MIDISynth;   /* iOS name for the DLS synth unit */
     sc = AUGraphAddNode(*graph, &desc, &synth_node);
     if (sc != noErr) { fprintf(stderr, "[midi] AUGraphAddNode synth %d\n", (int)sc); return 0; }
     desc.componentType = kAudioUnitType_Output;
@@ -2868,7 +2868,7 @@ static UINT ios_midi_out_get_volume(WORD dev_id, UINT *volume)
     if (!volume) return IOS_MMSYSERR_INVALPARAM;
     if (ios_dests[dev_id].caps.wTechnology == IOS_MOD_SYNTH) {
         AudioUnitGetParameter(ios_dests[dev_id].synth, kHALOutputParam_Volume,
-                              kAudioUnitParameterFlag_Output, 0, &left);
+                              kAudioUnitScope_Global, 0, &left);
         *volume = (WORD)(left * 0xffff) + ((WORD)(left * 0xffff) << 16);
         return IOS_MMSYSERR_NOERROR;
     }
@@ -2884,7 +2884,7 @@ static UINT ios_midi_out_set_volume(WORD dev_id, UINT volume)
         left = (volume & 0xffff) / 65535.0f;
         right = ((volume >> 16) & 0xffff) / 65535.0f;
         AudioUnitSetParameter(ios_dests[dev_id].synth, kHALOutputParam_Volume,
-                              kAudioUnitParameterFlag_Output, 0, fmaxf(left, right), 0);
+                              kAudioUnitScope_Global, 0, fmaxf(left, right), 0);
         return IOS_MMSYSERR_NOERROR;
     }
     return IOS_MMSYSERR_NOTSUPPORTED;

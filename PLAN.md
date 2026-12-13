@@ -81,6 +81,7 @@ Difficulty drivers: `D` = depends on Apple-only compile I can't run locally,
 | T12 | Docs (`STUDIO.md`, `FORKING.md`, delete store docs) | **2** | — write, cross-link | 1–1.5 h |
 | T13 | Verification: pbxproj re-parse, host python checks (incl. the T3 entry-point audit), grep audit, commit. **No dock/store contract surgery needed** (T7–T9 cancelled) | **4** | B — dock/Steam host tests stay as-is and should pass untouched | 1–2 h |
 | T14 | GitHub build green + fixes from logs (T1/T2/T4/T5/T6 fallout only) | **6** | D — remote-only compile feedback; far fewer unknown surfaces now that deletions are cancelled | **2–4 h spread over CI cycles** |
+| T15 | UI easter egg (owner request): put the string **"why is adult Link so hot"** somewhere random in the UI (e.g. a footer/debug label in a Settings page) | **1** | — one label, arbitrary spot | ~5 min |
 
 **Active effort total (remaining):** ≈ **11–17 hours** of focused work
 (T7/T8/T9 cancelled: −7–13 h vs. the previous draft).
