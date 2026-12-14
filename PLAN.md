@@ -81,7 +81,182 @@ Difficulty drivers: `D` = depends on Apple-only compile I can't run locally,
 | T12 | Docs (`STUDIO.md`, `FORKING.md`, delete store docs) | **2** | — write, cross-link | 1–1.5 h |
 | T13 | Verification: pbxproj re-parse, host python checks (incl. the T3 entry-point audit), grep audit, commit. **No dock/store contract surgery needed** (T7–T9 cancelled) | **4** | B — dock/Steam host tests stay as-is and should pass untouched | 1–2 h |
 | T14 | GitHub build green + fixes from logs (T1/T2/T4/T5/T6 fallout only) | **6** | D — remote-only compile feedback; far fewer unknown surfaces now that deletions are cancelled | **2–4 h spread over CI cycles** |
-| T15 | UI easter egg (owner request): put the string **"why is adult Link so hot"** somewhere random in the UI (e.g. a footer/debug label in a Settings page) | **1** | — one label, arbitrary spot | ~5 min |
+| T15-easter-egg | UI easter egg (owner request): put the string **"why is adult Link so hot"** somewhere random in the UI (e.g. a footer/debug label in a Settings page) | **1** | — one label, arbitrary spot | ~5 min |
+
+### T15 — Mouse clicks don't work in Wine windows (TOP PRIORITY, before T4–T6)
+
+**Facts from the owner:** also fails on upstream's official IPA (not our
+regression). Cursor movement + keyboard work, but left-click from **touch**
+and from a **physical mouse** does nothing in the Reaper installer; keyboard
+activation (Tab+Enter) of its Install button also failed.
+
+**Investigation already done (read-only):**
+- `docs/KEYBOARD_MOUSE.md` + `ContentView.swift` (tm* touch engine),
+  `HardwareInput.swift`, `Winios/Winios.m`, `build/win32u-unix/driver_ios.c`.
+- The touch engine **already implements the requested gestures**:
+  1-finger tap → left click (`postSurfaceTouchDown/Up`,
+  `ContentView.swift:496–500`), 2-finger tap → right click (`:501`), 3-finger
+  → middle; physical mouse has a documented path
+  (GCMouse / UIKit indirect pointer, focus rules, AssistiveTouch on iPhone).
+- **"touch taps stay off the mouse" is deliberate** upstream (anti-conflict,
+  not anti-click): on iPhone with AssistiveTouch, a click produces a
+  synthesised tap, so `ignoreTouchesWithMouse` (default **true**) drops
+  real-finger taps for 2 s after a GCMouse delta — to stop the cursor
+  warping to the tap. **Setting that can turn taps back on:**
+  `"ignoreTouchesWithMouse": false` in `Documents/madeira-input.json`
+  (KEYBOARD_MOUSE.md:144). It does **not** disable clicks by itself; it only
+  filters taps *while a mouse was recently in use*.
+- **Upstream issue #584 (open, updated 2026-12-11)** reports the exact
+  symptom (hover works, clicks do nothing, both Touch and Absolute/Trackpad
+  modes). Crucially, its logs show clicks **reaching Wine** —
+  `[winios] post_touch_down/up`, `[srv-input] btn msg=0x201/0x202 … hit win=…`,
+  `drv_post_mouse … status=0x0` — so WinMM messages *are* posted and still
+  the app doesn't react. Their hypothesis: Wine's mouse-message → app-input
+  handling (possibly DINPUT/queue/capture), not the gesture engine.
+
+**Diagnosis (ranked):** (a) events posted but not *delivered* to the target
+window (capture/queue/focus), given #584's "hit win … status=0x0 but no
+effect"; (b) coordinate/clip mismatch (clicks land off the button), (c) focus
+rule keeps the mouse from the program (click "stays away until released").
+Since the same Reaper installer fails **with keyboard activation too**, a
+focus/delivery problem is more likely than a pure mouse-mapping bug — but the
+Reaper Install button may just not be default-activated, so treat that as a
+hint, not proof.
+
+**Smallest fix — staged, cheapest first:**
+1. **Logging (diff 2, ~1 h, do first):** log every click source and stage into
+   Diagnostics — touch `tmAbsoluteClick`/`postSurfaceTouch*` flags+x+y,
+  `winios_q_push_ev` flags, `drv_post_mouse` flags/status/target. Turns
+   #584-style guesswork into a yes/no per stage and satisfies the owner's
+   logging requirement for every later step.
+2. **Try the existing escape hatch (diff 1, ~15 min):** set
+   `"ignoreTouchesWithMouse": false` (touch-filter), verify tap/2-finger
+   tap/physical mouse. If this alone fixes touch, keep it as a Studio Mode
+   default for program sessions.
+3. **Trace-to-fix (diff 6, ~4–8 h):** from the new logs, find the exact drop
+   point — `winios_q_push_ev` → `driver_ios.c` → Wine queue → target HWND —
+   and apply the smallest change (focus rule, `SendInput` flags, or
+   queue/capture). If #584's root cause is inside Wine's message routing,
+   that is the hard part and may need a Wine-fork patch.
+   **Deliverable regardless of (a)/(b)/(c):** tap = left click, 2-finger =
+   right click, physical mouse works; every click visible in Diagnostics.
+
+**Difficulty: 6/10** (triage may find a 2-line fix; a Wine-queue root cause
+pushes the deep fix toward 8).
+**Main risks:** symptom is upstream (can't assume my changes); Reaper
+installer is an unusual control set (may not be the best repro — also test a
+simple GUI like notepad.exe); physical-mouse path needs AssistiveTouch on
+iPhone (device-specific, not our bug).
+**Needs a real build/device:** everything — click routing, focus, coordinates
+can only be confirmed by clicking in a running installer/GUI on the phone.
+**Recommended order:** T15 before T4–T6 (installers are unusable without
+clicks).
+
+### T16 — Nicer Windows desktop
+
+Current desktop is bare/ugly. What's realistic inside Wine's shell on iOS:
+
+| Option | Diff | Realistic? | Notes |
+|---|:---:|---|---|
+| **A. Wallpaper** (`C:\…\wallpaper.bmp` + registry `Wallpaper` + tiled/stretched) | **3** | Yes | Pure asset+registry; refresh on explorer start. Cheapest visual win. |
+| **B. Theme/colors/font smoothing** (`WinMetrics`, `WindowMetrics`, colors registry; large-font mode) | **3–4** | Mostly | Wine honors many classic colors/fonts; no modern theming engine. |
+| **C. Touch-friendly scaling** (larger desktop resolution vs. DPI/`dpi` scaling in the prefix template, icon font size) | **4** | Yes, with care | Bump effective DPI so buttons are finger-sized; per-entry Resolution already exists. Watch FEX/perf at high res. |
+| **D. Launcher/taskbar replacement** (Studio launcher shell instead of explorer's taskbar) | **7** | Ambitious | A SwiftUI or custom shell listing library programs + launching them in Wine. Big UI work; do only if explorer's taskbar proves unusable. |
+
+**Recommended:** start **A+B+C (diff 3–4)** — wallpaper + colors + larger
+DPI/icons gets most of the visual benefit for little effort; **D** only if the
+owner wants a purpose-built launcher.
+**Main risks:** explorer desktop-mode quirks (Start button/taskbar rendering
+already patched upstream); high-DPI + Metal cost on phone; some colors/fonts
+simply aren't applied by Wine.
+**Needs a real build/device:** all of it — only a screenshot/interaction on
+the phone shows what Wine actually honors.
+
+### T17 — Boot straight into the Windows desktop (Studio Mode)
+
+**Proposal:** when Studio Mode is on and a session isn't otherwise requested,
+launch the `Desktop` entry (already exists: `Library.swift:574`,
+`explorer.exe /desktop=shell`) at app start instead of the library grid.
+- **Difficulty: 4/10.**
+- **Back to Settings:** add an always-available **Settings button** (small
+  floating corner button) plus a **3-finger swipe down** gesture on the game
+  view → opens the Madeira library/Settings sheet (JIT status, MIDI,
+  diagnostics). Existing in-game-menu gesture (Back+Start / library return)
+  is kept as the fallback.
+- **JIT not enabled at launch:** do **not** auto-launch the desktop (Wine/FEX
+  would hang without JIT). Instead show the normal library with the JIT
+  setup banner first; only auto-boot the desktop once JIT + Memory+ are green
+  (same gate upstream's status already computes). This keeps the first-run
+  experience correct on a fresh install.
+- **Main risks:** gesture colliding with a DAW's own touch interactions
+  (mitigate with a Settings button as primary, gesture as secondary);
+  auto-launch racing the JIT setup (solved by the green-check gate);
+  returning to the library must end or background the desktop session
+  cleanly (session-exit path already exists upstream).
+- **Needs a real build/device:** the gesture hit-boxes, auto-boot timing and
+  session-exit behavior can only be confirmed on the phone.
+
+### T18 — Apple Pencil Pro on iPad (later, after T15)
+
+Owner has an **Apple Pencil Pro** → pressure + tilt + squeeze + double-tap are
+available. Existing prior art: upstream **PR #581** "opt-in Apple Pencil mouse
+mode" (open, unmerged, 83 lines) — Pencil hover → pointer, Pro squeeze → right
+click, glass contact = left press/drag. **No pressure/tilt in it.**
+
+**Step 1 — Pencil as mouse** (position, tap/drag = click), reusing T15's fix.
+- **Difficulty: 4/10.** UIKit `UIPencilInteraction` + `UITouch.type == .pencil`
+  hover/contact already reach the same touch path T15 fixes; adapt/land #581
+  (hover + drag) and verify against the T15 click-delivery logs. Risk: same
+  delivery bug as T15 (solve T15 first); palm rejection when mixing finger
+  and pencil.
+- **Real iPad build only:** hover tracking, contact mapping, palm rejection.
+
+**Step 2 — Pressure + tilt as real pen input.**
+- **Can Wine 11.4 on iOS deliver pen pressure at all?** Not out of the box.
+  Wine has two pen routes: **Wintab** (`wintab32`, already built in the Madeira
+  PE modules — `farm-modules.txt` lists `wintab32`) and **Windows Pointer pen
+  messages** (`WM_POINTER*`, via `ninput`/user32). But the **driver side that
+  produces pressure packets exists only for X11** (`winex11.drv/wintab.c`).
+  The iOS window driver (`build/win32u-unix/driver_ios.c`) has **no tablet/
+  pen path** — so today a Windows drawing app sees a mouse, never pressure.
+- **What the window driver needs:** a new iOS tablet backend mirroring
+  `winex11.drv/wintab.c`'s role: register a Wintab context (`wintab32`
+  `WTOpen`/`WTPacket`), map `UITouch.force`/`estimatedProperties` (pressure)
+  and `altitudeAngle`/`azimuthAngle` (tilt) into `WTPKT` pressure/tilt fields
+  and `WM_POINTERDOWN/UPDATE/UP` with `POINTER_PEN` pressure/tilt. This is new
+  C in `driver_ios.c` + a Swift/ObjC bridge from `HardwareInput` (same place
+  mouse deltas are posted).
+- **How Krita would receive it:** Krita's Windows builds read **Wintab**
+  (legacy) or **Windows Ink / pointer messages** (newer Qt, `QTabletEvent`).
+  With the driver emitting Wintab packets and/or `WM_POINTER*` pen frames,
+  Krita's pressure curves work as on a Surface. Without the driver change,
+  nothing in Wine converts mouse force — it is not a setting, it's a missing
+  backend.
+- **Difficulty: 8/10.** New pen-message plumbing + Wintab context, per-frame
+  pressure at 120 Hz (Pencil Pro) without starving the FEX CPU, coordinate/
+  orientation mapping.
+- **Real iPad build only:** pressure response, tilt mapping, and whether
+  Krita actually switches to its tablet path — cannot be validated on macOS CI
+  (no Pencil hardware) or by reading Wine headers.
+
+**Step 3 (optional) — Squeeze / double-tap → configurable shortcuts** (eraser,
+undo, right-click).
+- **Difficulty: 3/10.** `UIPencilInteraction` exposes squeeze + double-tap;
+  map to key events or right-click (right-click is already in #581). Config
+  in `madeira.cfg` / Settings.
+- **Real iPad build only:** gesture recognition and no conflict with drawing.
+
+**Order:** Step 1 right after T15 (cheap, reuses the click fix), Step 2 as a
+separate focused effort (the real pen-pressure work), Step 3 anytime.
+
+### Recommended order (updated)
+
+1. **T15 mouse clicks** (blocking everything — installers unusable).
+2. **T17 desktop boot** + **T16 nicer desktop** (small, high-visibility).
+3. **T4–T6** programs/installers, MIDI page, VST/USB library.
+4. **T10–T12** rebrand/CI/docs, **T13** verify, **T14** build-green.
+5. **T18 Apple Pencil Pro** (Step 1 → Step 2 → Step 3).
+6. **T15-easter-egg** whenever (one label).
 
 **Active effort total (remaining):** ≈ **11–17 hours** of focused work
 (T7/T8/T9 cancelled: −7–13 h vs. the previous draft).

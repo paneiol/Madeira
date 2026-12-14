@@ -492,7 +492,10 @@ final class MetalBackedView: UIView {
         guard activeTouches(event).isEmpty else { return }   // wait for every finger
         let peak = tmPeak, mid = tmMidpoint(), brokeSlop = tmSlopBroken
         tmResetGesture()
-        guard !brokeSlop else { return }
+        guard !brokeSlop else {
+            LogStore.shared.log("[clicks] touchMode tap rejected: slop broken (peak=\(peak))")
+            return
+        }
         switch peak {
         case 1:
             let (x, y) = mapPoint(mid)
@@ -500,7 +503,9 @@ final class MetalBackedView: UIView {
             postSurfaceTouchUp(x, y)
         case 2: tmAbsoluteClick(down: F_RDOWN, up: F_RUP, at: mid)
         case 3: tmAbsoluteClick(down: F_MDOWN, up: F_MUP, at: mid)
-        default: break
+        default:
+            LogStore.shared.log("[clicks] touchMode tap: no click for peak=\(peak) fingers")
+            break
         }
     }
 
@@ -568,7 +573,15 @@ final class MetalBackedView: UIView {
     }
 
     private func postSurfacePointer(_ x: Int32, _ y: Int32, _ flags: UInt32, data: UInt32 = 0) {
-        guard let event = HardwareInput.shared.surfacePointerEvent(x: x, y: y, flags: flags, data: data) else { return }
+        guard let event = HardwareInput.shared.surfacePointerEvent(x: x, y: y, flags: flags, data: data) else {
+            // T15 click diagnostics: a nil event for a motion-only packet is
+            // the relative-motion suppression working as intended; for a
+            // button packet it means the click was dropped here.
+            if flags & 0x17E != 0 {
+                LogStore.shared.log("[clicks] surfacePointerEvent=nil for button flags=0x\(String(flags, radix: 16)) at (\(x),\(y)) data=\(data) relMotion=\(HardwareInput.shared.hardwareOwnsRelativeMotion)")
+            }
+            return
+        }
         winios_pointer(event.x, event.y, event.flags, event.data)
     }
 
@@ -630,8 +643,14 @@ final class MetalBackedView: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if HardwareInput.shared.interceptTouches(touches, event, .began) { return }
-        guard let touches = tmgFilter(touches, .began) else { return }
+        if HardwareInput.shared.interceptTouches(touches, event, .began) {
+            LogStore.shared.log("[clicks] began intercepted by HardwareInput (indirect-pointer / synthesised / touch filter)")
+            return
+        }
+        guard let touches = tmgFilter(touches, .began) else {
+            LogStore.shared.log("[clicks] began swallowed by TouchMouseGate (MADEIRA_TOUCH_MOUSE / pad overlay)")
+            return
+        }
         if touchPointerMode { touchModeBegan(touches); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
@@ -759,8 +778,14 @@ final class MetalBackedView: UIView {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if HardwareInput.shared.interceptTouches(touches, event, .ended) { return }
-        guard let touches = tmgFilter(touches, .ended) else { return }
+        if HardwareInput.shared.interceptTouches(touches, event, .ended) {
+            LogStore.shared.log("[clicks] ended intercepted by HardwareInput")
+            return
+        }
+        guard let touches = tmgFilter(touches, .ended) else {
+            LogStore.shared.log("[clicks] ended swallowed by TouchMouseGate")
+            return
+        }
         if touchPointerMode { touchModeEnded(touches, event); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
@@ -799,6 +824,8 @@ final class MetalBackedView: UIView {
             fputs("[trackpad] ended: click\n", stderr)
             postPointer(F_LDOWN)
             postPointer(F_LUP)
+        } else {
+            LogStore.shared.log("[clicks] desktop tap NOT posted: movedBeyondSlop=\(movedBeyondSlop) dt=\(String(format: "%.3f", now - touchStartTime))s relative=\(InputSettings.shared.relative)")
         }
     }
 

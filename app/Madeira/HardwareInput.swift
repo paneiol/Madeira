@@ -805,6 +805,7 @@ final class HardwareInput: ObservableObject {
     private var pendingButtons: [MouseButton: (at: CFTimeInterval, released: Bool)] = [:]
     private var gcButtonSeen = false
     private var buttonRouteTraceCount = 0
+    private var syncButtonTraceCount = 0
 
     // MARK: cursor and lock state (main thread)
 
@@ -1629,6 +1630,12 @@ final class HardwareInput: ObservableObject {
 
     private func syncButtons() {
         let edges = buttonsPosted.update(gameButtons)
+        if !edges.down.isEmpty || !edges.up.isEmpty {
+            syncButtonTraceCount += 1
+            if syncButtonTraceCount <= 120 {
+                log("[clicks] syncButtons posted down=\(edges.down) up=\(edges.up) game=\(gameButtons) base=\(baseFocused) mouse=\(mouseFocused)")
+            }
+        }
         for b in edges.up { let e = b.event(down: false); winios_pointer(0, 0, e.flags, e.data) }
         for b in edges.down { let e = b.event(down: true); winios_pointer(0, 0, e.flags, e.data) }
     }
@@ -1807,6 +1814,7 @@ final class HardwareInput: ObservableObject {
     func interceptTouches(_ touches: Set<UITouch>, _ event: UIEvent?, _ phase: TouchPhase) -> Bool {
         guard Self.enabled else { return false }
         if touches.contains(where: { $0.type == .indirectPointer }) {
+            log("[clicks] intercept: indirectPointer touch phase=\(phase) routed to pointer buttons")
             switch phase {
             case .moved: break
             case .cancelled: uikitButtons([])       // no mask worth reading: drop all
@@ -1949,6 +1957,9 @@ final class HardwareInput: ObservableObject {
                                        rawSeen: gcButtonsSeen, focused: baseFocused)
             : (baseFocused ? want : [])
         if !want.isEmpty { noteUIKitPointer(); setMouseInUse(true) }
+        if !want.isEmpty, allowed != gameButtons {
+            log("[clicks] uikitButtons want=\(want) allowed=\(allowed) base=\(baseFocused)")
+        }
         guard allowed != gameButtons else { return }
         gameButtons = allowed
         syncButtons()

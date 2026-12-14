@@ -72,6 +72,37 @@ owner forks + pushes (see `docs/FORKING.md`, PLAN T12)._
 - [x] **🛑 CHECKPOINT 1 — PASSED:** owner forked + pushed; after 2 fixes
       (mesa DNS re-run; iOS `MIDISynth`/`Scope_Global` constants) run
       `49168894657` is green, artifact `Madeira-ipa` (205 MB).
+- [ ] **NEW PRIORITIES (owner, 2026-12-14) — plan written, awaiting approval
+      before any coding:**
+  - **T15 (top priority, diff 6): mouse clicks don't work in Wine windows**
+    (upstream bug, not our regression — also fails on official IPA). Read-only
+    investigation done: touch gestures already implemented (tap=left,
+    2-finger=right); `ignoreTouchesWithMouse` filter is the deliberate
+    "taps off mouse" behaviour (`madeira-input.json` can disable it);
+    upstream issue **#584** shows clicks *reaching* Wine but having no effect.
+    Plan: add click logging first (diff 2) → try filter-off (diff 1) →
+    trace-and-fix delivery (diff 6, ~4–8 h). Physical-mouse needs
+    AssistiveTouch on iPhone.
+  - **T16 (diff 3–4 / 7): nicer Windows desktop** — wallpaper (3),
+    theme/colors (3–4), touch-friendly DPI scaling (4), optional launcher
+    shell (7). Start A+B+C.
+  - **T17 (diff 4): boot straight into the desktop** in Studio Mode;
+    Settings via corner button + 3-finger swipe down; if JIT isn't enabled,
+    show the library with JIT setup first (no auto-boot).
+  - **Order:** T15 → T17/T16 → T4–T6 → T10–T12 → T13/T14 → **T18 Apple
+    Pencil Pro (iPad, later)**. **No code until the owner approves.**
+  - **T18 Apple Pencil Pro (owner, 2026-12-14):** Step 1 pencil-as-mouse
+    (diff 4, reuses T15 fix; upstream PR #581 = hover + squeeze right-click,
+    no pressure). Step 2 pressure/tilt (diff 8): **Wine 11.4 on iOS cannot
+    deliver pen pressure today** — `wintab32` is built but the only tablet
+    backend is X11 (`winex11.drv/wintab.c`); the iOS window driver
+    (`driver_ios.c`) has no pen path, so a new Wintab/`WM_POINTER*` pen
+    backend is needed (map `UITouch.force`/`altitudeAngle`/`azimuthAngle`
+    into pressure/tilt packets); Krita reads Wintab (legacy) or Windows
+    Pointer pen messages (Qt) — without this backend it only sees a mouse.
+    Step 3 optional squeeze/double-tap shortcuts (diff 3). Every step
+    verifiable only on a real iPad build (pressure/tilt/palm-rejection can't
+    be validated on CI or by headers).
 - [ ] **T4** (diff 5, ~2–3 h) Programs/Installers settings page.
 - [ ] **T5** (diff 4, ~1–1.5 h) MIDI devices page.
 - [ ] **T6** (diff 5, ~2–3 h) VST + USB sample-library page (Omnisphere STEAM).
