@@ -1,7 +1,9 @@
 # Madeira Studio — Status
 
-_Last updated: 2026-12-13. **At CHECKPOINT 1:** T2+T3 done and committed on
-`madeira-studio`; awaiting the owner's fork + push + first Actions build.
+_Last updated: 2026-12-14. **✅ CHECKPOINT 1 PASSED:** Actions run
+`49168894657` succeeded at `2a2b2be`; artifact `Madeira-ipa` (205 MB, contains
+`Madeira.ipa`) is on the fork. T1/T2/T3 are now compile-verified. Next:
+owner's iPhone first-test (PLAN → "iPhone first-test steps") and/or T4–T6.
 Branch: `madeira-studio`. Upstream clone: https://github.com/willfaust/Madeira
 (shallow, main @ `fbad430`). **Not pushed** — no GitHub credentials/`gh` here;
 owner forks + pushes (see `docs/FORKING.md`, PLAN T12)._
@@ -67,8 +69,9 @@ owner forks + pushes (see `docs/FORKING.md`, PLAN T12)._
       sheets (`.steamSignIn/.gogSignIn/.epicSignIn/.eaSignIn/.dock`),
       Onboarding (`steps(signIn:dock:)`, section `shown`), library store
       tabs (`LibraryStoreTab.available`) and Dock start guards.
-- [ ] **🛑 CHECKPOINT 1 — CURRENT:** owner forks + pushes `madeira-studio`
-      → first Actions build. (No deletion gate: T7–T9 cancelled.)
+- [x] **🛑 CHECKPOINT 1 — PASSED:** owner forked + pushed; after 2 fixes
+      (mesa DNS re-run; iOS `MIDISynth`/`Scope_Global` constants) run
+      `49168894657` is green, artifact `Madeira-ipa` (205 MB).
 - [ ] **T4** (diff 5, ~2–3 h) Programs/Installers settings page.
 - [ ] **T5** (diff 4, ~1–1.5 h) MIDI devices page.
 - [ ] **T6** (diff 5, ~2–3 h) VST + USB sample-library page (Omnisphere STEAM).
@@ -101,7 +104,7 @@ owner forks + pushes (see `docs/FORKING.md`, PLAN T12)._
 | pbxproj integrity (T2) | Pass (472 defs, 0 dup IDs, 225 buildfiles resolve) |
 | Studio flag logic (T3) | Pass (45 store keys off, non-store keys on) |
 | Swift compile | Impossible here (no Xcode/iOS SDK) — Actions is the gate |
-| IPA build | GitHub Actions `xcode-27` only |
+| IPA build | **Pass** — run `49168894657` success @ `2a2b2be`, artifact `Madeira-ipa` 205 MB |
 
 ## Known risks
 

@@ -103,11 +103,11 @@ integrity; the T4–T6 pages register as they land.) Owner decision
 2026-12-13: store/Dock deletion (former T7–T9) is **cancelled** — hiding via
 T3 is sufficient — so there is no deletion gate at this checkpoint anymore;
 the first green build just de-risks T1/T2 before T4–T6 land.
-- **Status:** T1 ✅ (written, uncompiled), T2 ✅ (`CoreMIDI.framework` +
-  `StudioMode.swift` registered; pbxproj re-parsed clean), T3 ✅
-  (`StudioMode` defaults the 45 store/game keys off; both flag funnels +
-  `MadeiraApp` hook patched). **Committed on `madeira-studio`; awaiting the
-  owner's fork + push + first Actions build.**
+- **Status:** T1 ✅, T2 ✅, T3 ✅ — **Checkpoint 1 PASSED 2026-12-13:**
+  Actions run `49168894657` green at `2a2b2be`, artifact `Madeira-ipa`
+  (205 MB). T1 needed two iOS-SDK constant fixes (`kAudioUnitSubType_MIDISynth`,
+  `kAudioUnitScope_Global`); the build script now surfaces `.err` diagnostics
+  in CI logs. Next: owner's iPhone first-test, and T4–T6.
 - While that first build runs, **T4 → T5 → T6** continue locally (the three
   new pages; independent of each other).
 - **T10 → T11 → T12** (rebrand + CI + docs) also proceed in parallel — cheap,
