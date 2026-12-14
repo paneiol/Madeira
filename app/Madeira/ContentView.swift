@@ -110,8 +110,14 @@ final class MetalHostView: UIView {
             ?? MadeiraConfig.get("env.MADEIRA_TOUCH_MOUSE")  // 1: touches always reach the program as a mouse, 0: never; default: not while touch controller mappings are shown
             ?? ProcessInfo.processInfo.environment["MADEIRA_TOUCH_MOUSE"]
         let m: Mode = v == "1" ? .on : (v == "0" ? .off : .auto)
-        LogStore.shared.log("[touch-mouse] mode=\(m.rawValue)")
-        return m
+        // T15 (Madeira Studio): in Studio Mode the auto gate swallowed most
+        // taps in program sessions (the touch-controls overlay is up for
+        // game-mode entries), so clicks never reached Wine. Auto becomes
+        // "always reach the program" here; an explicit env value still wins.
+        // On-screen touch buttons are separate views and still get their taps.
+        let effective: Mode = (StudioMode.enabled && m == .auto) ? .on : m
+        LogStore.shared.log("[touch-mouse] mode=\(effective.rawValue)\(effective != m ? " (auto→on in Studio Mode, T15)" : "")")
+        return effective
     }()
     /// Set by TouchControlsOverlay.configureGamepad: the landscape overlay is
     /// visible, not editing, and has at least one controller mapping.
