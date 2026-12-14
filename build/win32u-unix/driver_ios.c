@@ -163,6 +163,21 @@ void winios_drv_post_mouse(int x, int y, unsigned int flags, unsigned int mouse_
      * of the NtUserCallHwndParam inline — we get the raw NTSTATUS and skip
      * a dispatch layer that can fail for its own reasons. */
     ios_foreground_if_none( "an injected mouse event" );   /* MADEIRA_INPUT_FOREGROUND */
+    /* T15 diagnostics: for button posts, log what the point hit-test resolves
+     * to (top-level vs child control). Close/minimize (non-client) work on
+     * device while child buttons (e.g. an installer's Install) never even
+     * highlight, so the child routing at dispatch is the suspect link. */
+    if (flags & 0x17E)
+    {
+        static unsigned btn_cnt;
+        if (btn_cnt++ < 60)
+        {
+            POINT pt = { x, y };
+            HWND hit = NtUserWindowFromPoint( pt );
+            dprintf( 2, "[winios] drv_post_mouse btn flags=0x%x x=%d y=%d wfp=%p\n",
+                     flags, x, y, hit );
+        }
+    }
     NTSTATUS st = send_hardware_message( NULL, 0, &input, 0 );
     {
         static unsigned cnt;
