@@ -154,13 +154,18 @@ clicks).
 
 ### T16 — Nicer Windows desktop
 
-Current desktop is bare/ugly. What's realistic inside Wine's shell on iOS:
+Current desktop is bare/ugly — verified on device: **no desktop icons, no
+accessories shortcuts, nothing to tap/test** (owner, 2026-12-14). T16 scope
+therefore also includes populating the desktop (shortcuts to installed
+programs, Notepad/Explorer accessories) — see option D0 below. What's
+realistic inside Wine's shell on iOS:
 
 | Option | Diff | Realistic? | Notes |
 |---|:---:|---|---|
 | **A. Wallpaper** (`C:\…\wallpaper.bmp` + registry `Wallpaper` + tiled/stretched) | **3** | Yes | Pure asset+registry; refresh on explorer start. Cheapest visual win. |
 | **B. Theme/colors/font smoothing** (`WinMetrics`, `WindowMetrics`, colors registry; large-font mode) | **3–4** | Mostly | Wine honors many classic colors/fonts; no modern theming engine. |
 | **C. Touch-friendly scaling** (larger desktop resolution vs. DPI/`dpi` scaling in the prefix template, icon font size) | **4** | Yes, with care | Bump effective DPI so buttons are finger-sized; per-entry Resolution already exists. Watch FEX/perf at high res. |
+| **D0. Populate the desktop** (shortcuts to library programs + accessories like Notepad/Explorer on the desktop/Start menu) | **3–4** | Yes | `.lnk` files / Start menu entries created when a program is added; uses existing Library entries. Also gives T15 a child-button test target. |
 | **D. Launcher/taskbar replacement** (Studio launcher shell instead of explorer's taskbar) | **7** | Ambitious | A SwiftUI or custom shell listing library programs + launching them in Wine. Big UI work; do only if explorer's taskbar proves unusable. |
 
 **Recommended:** start **A+B+C (diff 3–4)** — wallpaper + colors + larger
