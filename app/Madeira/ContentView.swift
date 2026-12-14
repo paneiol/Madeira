@@ -385,7 +385,7 @@ final class MetalBackedView: UIView {
     private var tmTwoFingerLastY: CGFloat = 0
     private var tmScrollAccum: CGFloat = 0
     private static let tmHoldDelay: TimeInterval = 0.25
-    private static let tmSlop: CGFloat = 10
+    private static let tmSlop: CGFloat = 22   // T15: 10pt rejected normal finger taps on iPad (drift on release)
     private let F_MDOWN: UInt32 = 0x20, F_MUP: UInt32 = 0x40
 
     private var touchPointerMode: Bool { InputSettings.shared.touchMode }
@@ -737,7 +737,7 @@ final class MetalBackedView: UIView {
         let p = t.location(in: self)
         let dx = p.x - lastPanPoint.x, dy = p.y - lastPanPoint.y
         lastPanPoint = p
-        if hypot(p.x - touchStartPoint.x, p.y - touchStartPoint.y) > 10 { movedBeyondSlop = true }
+        if hypot(p.x - touchStartPoint.x, p.y - touchStartPoint.y) > 22 { movedBeyondSlop = true }   // T15: was 10pt, rejected drifting finger taps on iPad
 
         /* ml641 RELATIVE (mouse-look) MODE.
          *
